@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import {
   AlertCircle,
   BarChart3,
@@ -28,8 +29,34 @@ import {
 import { I18N, type LangCode } from './lib/i18n';
 import { OfflineStore } from './lib/offline';
 import { inspectPdfMetadata, type PdfInspectResult } from './lib/pdfInspect';
+import { auth, googleProvider, testConnection } from './lib/firebase';
+import { extractSinglePageFromBuffer } from './lib/pdfClientParser';
+import { buildExcelBlob, buildPdfBlob, parsePortalTable } from './lib/excelClient';
+import {
+  addLocationCloud,
+  bulkDeleteBillsCloud,
+  checkPaymentsBatchCloud,
+  computeFacets,
+  computeReportsFromBills,
+  createOrUpdateBillCloud,
+  ensureUserProfile,
+  exportJsonBackupCloud,
+  fetchAllBillsCloud,
+  fetchAppSettingsCloud,
+  fetchImportsCloud,
+  fetchLocationsFromCloud,
+  fetchUsersAdminCloud,
+  filterBillsLocal,
+  importPdfClientSide,
+  reconcilePortalTableCloud,
+  restoreJsonBackupCloud,
+  saveAppSettingsCloud,
+  seedDefaultLocationsIfEmpty,
+  syncOfflineOpsCloud,
+  updatePaymentManualCloud,
+  updateUserAdminCloud,
+} from './lib/firestoreService';
 import type {
-  BackupFileItem,
   Bill,
   BillsFacets,
   FailedPageInfo,
@@ -95,11 +122,7 @@ function StatusCell({ status }: { status: PaymentStatus }) {
 
 function BrandEmblem({ className = 'h-8 w-8' }: { className?: string }) {
   return (
-    <svg
-      viewBox="0 0 128 128"
-      className={className}
-      aria-hidden="true"
-    >
+    <svg viewBox="0 0 128 128" className={className} aria-hidden="true">
       <rect width="128" height="128" rx="24" fill="#14532d" />
       <path
         d="M64 24C44 48 34 64 34 80a30 30 0 0 0 60 0c0-16-10-32-30-56z"
@@ -115,6 +138,17 @@ function BrandEmblem({ className = 'h-8 w-8' }: { className?: string }) {
   );
 }
 
+function downloadBlob(blob: Blob, filename: string) {
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+}
+
 export default function App() {
   const [lang, setLang] = useState<LangCode>(() => {
     const saved = localStorage.getItem('vrm_lang');
@@ -122,16 +156,9 @@ export default function App() {
   });
   const t = I18N[lang];
 
-  // Auth & token held strictly in memory
-  const [authToken, setAuthToken] = useState<string | null>(null);
+  // Firebase Auth state
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [needsSetup, setNeedsSetup] = useState(false);
-
-  // Login / setup form state
-  const [loginUsername, setLoginUsername] = useState('admin');
-  const [loginFullName, setLoginFullName] = useState('System Administrator');
-  const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
@@ -147,16 +174,13 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
 
-  const pushToast = useCallback(
-    (kind: ToastMessage['kind'], text: string) => {
-      const id = Date.now() + Math.floor(Math.random() * 1000);
-      setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
-      setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, 5000);
-    },
-    []
-  );
+  const pushToast = useCallback((kind: ToastMessage['kind'], text: string) => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 5000);
+  }, []);
 
   // Core data state
   const [locations, setLocations] = useState<LocationsResponse>({
@@ -164,17 +188,8 @@ export default function App() {
     locations: [],
     bill_villages: [],
   });
-  const [bills, setBills] = useState<Bill[]>([]);
-  const [billsTotal, setBillsTotal] = useState(0);
+  const [allBills, setAllBills] = useState<Bill[]>([]);
   const [billsLoading, setBillsLoading] = useState(false);
-  const [facets, setFacets] = useState<BillsFacets>({
-    districts: [],
-    tehsils: [],
-    villages: [],
-    years: [],
-    seasons: [],
-  });
-  const [reports, setReports] = useState<ReportsData | null>(null);
   const [importHistory, setImportHistory] = useState<ImportLog[]>([]);
 
   // Records filters
@@ -188,7 +203,7 @@ export default function App() {
   const [fOwner, setFOwner] = useState('');
   const [fFather, setFFather] = useState('');
   const [fPsid, setFPsid] = useState('');
-  const [selectedBillIds, setSelectedBillIds] = useState<number[]>([]);
+  const [selectedBillIds, setSelectedBillIds] = useState<string[]>([]);
 
   // Modals
   const [billModalOpen, setBillModalOpen] = useState(false);
@@ -206,6 +221,7 @@ export default function App() {
   const [impDetecting, setImpDetecting] = useState(false);
   const [impDetected, setImpDetected] = useState<PdfInspectResult | null>(null);
   const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState('');
   const [importSummary, setImportSummary] = useState<{
     filename: string;
     pages: number;
@@ -217,7 +233,7 @@ export default function App() {
   const impFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Payments tab state
-  const [selectedPayIds, setSelectedPayIds] = useState<number[]>([]);
+  const [selectedPayIds, setSelectedPayIds] = useState<string[]>([]);
   const [payNotice, setPayNotice] = useState('');
   const [checkingPayments, setCheckingPayments] = useState(false);
   const [recDistrict, setRecDistrict] = useState('Sahiwal');
@@ -234,16 +250,10 @@ export default function App() {
   const [locTehsil, setLocTehsil] = useState('');
   const [locVillage, setLocVillage] = useState('');
   const [cfgUrl, setCfgUrl] = useState('');
-  const [cfgKey, setCfgKey] = useState('');
-  const [cfgKeySet, setCfgKeySet] = useState(false);
   const [cfgTimeout, setCfgTimeout] = useState('12');
   const [usersList, setUsersList] = useState<User[]>([]);
-  const [newUsername, setNewUsername] = useState('');
-  const [newFullName, setNewFullName] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [newRole, setNewRole] = useState<UserRole>('operator');
-  const [backups, setBackups] = useState<BackupFileItem[]>([]);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
+  const [restoring, setRestoring] = useState(false);
 
   // Sync language direction
   useEffect(() => {
@@ -252,53 +262,40 @@ export default function App() {
     localStorage.setItem('vrm_lang', lang);
   }, [lang]);
 
-  // Authenticated fetch helper
-  const apiFetch = useCallback(
-    async <T,>(url: string, opts: RequestInit = {}): Promise<T> => {
-      const headers = new Headers(opts.headers || {});
-      if (authToken) {
-        headers.set('Authorization', `Bearer ${authToken}`);
-      }
-      const res = await fetch(url, { ...opts, headers });
-      const ct = res.headers.get('content-type') || '';
-      const data = ct.includes('application/json') ? await res.json() : await res.text();
-      if (!res.ok) {
-        const msg =
-          typeof data === 'object' && data && 'detail' in data
-            ? String((data as { detail: string }).detail)
-            : `Error ${res.status}`;
-        throw new Error(msg);
-      }
-      return data as T;
-    },
-    [authToken]
-  );
-
   const refreshQueueCount = useCallback(async () => {
     const q = await OfflineStore.getQueue();
     setQueueCount(q.length);
   }, []);
 
-  // Check initial auth status
+  // Firebase connection test + Auth state listener
   useEffect(() => {
-    let active = true;
-    (async () => {
+    testConnection();
+    refreshQueueCount();
+
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setUser(null);
+        setAuthLoading(false);
+        return;
+      }
       try {
-        const status = await fetch('/api/auth/status').then((r) => r.json());
-        if (active) setNeedsSetup(Boolean(status?.needsSetup));
-      } catch {
+        const profile = await ensureUserProfile(fbUser);
+        setUser(profile);
+        await OfflineStore.setMeta('user', profile);
+      } catch (err) {
         if (!navigator.onLine) {
-          const cachedUser = await OfflineStore.getMeta<User>('user');
-          if (active && cachedUser) setUser(cachedUser);
+          const cached = await OfflineStore.getMeta<User>('user');
+          if (cached) setUser(cached);
+        } else {
+          setLoginError(err instanceof Error ? err.message : 'Profile load failed');
+          setUser(null);
         }
       } finally {
-        if (active) setAuthLoading(false);
+        setAuthLoading(false);
       }
-    })();
-    refreshQueueCount();
-    return () => {
-      active = false;
-    };
+    });
+
+    return () => unsub();
   }, [refreshQueueCount]);
 
   // Network listeners
@@ -313,245 +310,162 @@ export default function App() {
     };
   }, []);
 
-  const loadLocations = useCallback(async () => {
-    try {
-      const res = await apiFetch<LocationsResponse>('/api/locations');
-      setLocations(res);
-      await OfflineStore.setMeta('locations', res);
-      const distKeys = Object.keys(res.districts);
-      if (distKeys.length > 0) {
-        setImpDistrict((prev) => {
-          const nextDist = prev || distKeys[0];
-          const ts = res.districts[nextDist] || [];
-          setImpTehsil((prevT) => prevT || ts[0] || '');
-          return nextDist;
-        });
-      }
-    } catch {
-      const cached = await OfflineStore.getMeta<LocationsResponse>('locations');
-      if (cached) setLocations(cached);
-    }
-  }, [apiFetch]);
-
-  const buildFilterQs = useCallback(
-    (extra: Record<string, string> = {}) => {
-      const p = new URLSearchParams();
-      const map: Record<string, string> = {
-        districts: fDistricts.join(','),
-        tehsils: fTehsils.join(','),
-        villages: fVillages.join(','),
-        years: fYears.join(','),
-        seasons: fSeasons.join(','),
-        statuses: fStatuses.join(','),
-        khata: fKhata.trim(),
-        owner: fOwner.trim(),
-        father: fFather.trim(),
-        psid: fPsid.trim(),
-        ...extra,
-      };
-      for (const [k, v] of Object.entries(map)) {
-        if (v) p.set(k, v);
-      }
-      return p.toString();
-    },
-    [fDistricts, fTehsils, fVillages, fYears, fSeasons, fStatuses, fKhata, fOwner, fFather, fPsid]
+  const isAuthorized = Boolean(
+    user && user.isActive && (user.role === 'admin' || user.role === 'operator' || user.role === 'viewer')
   );
+  const canEdit = Boolean(user && user.isActive && (user.role === 'admin' || user.role === 'operator'));
 
-  const loadBills = useCallback(
-    async (overrideEmpty = false) => {
-      setBillsLoading(true);
+  const loadLocations = useCallback(
+    async (billsSource: Bill[]) => {
       try {
-        const qs = overrideEmpty ? 'limit=2000' : buildFilterQs({ limit: '2000' });
-        if (navigator.onLine && authToken) {
-          const res = await apiFetch<{
-            items: Bill[];
-            total: number;
-            facets: BillsFacets;
-          }>(`/api/bills?${qs}`);
-          setBills(res.items);
-          setBillsTotal(res.total);
-          setFacets(res.facets);
-          if (qs === 'limit=2000') {
-            await OfflineStore.putAllBills(res.items);
+        if (navigator.onLine && isAuthorized && user) {
+          if (user.role === 'admin' || user.role === 'operator') {
+            await seedDefaultLocationsIfEmpty(user.uid, true);
+          }
+          const res = await fetchLocationsFromCloud(billsSource);
+          setLocations(res);
+          await OfflineStore.setMeta('locations', res);
+          const distKeys = Object.keys(res.districts);
+          if (distKeys.length > 0) {
+            setImpDistrict((prev) => {
+              const nextDist = prev || distKeys[0];
+              const ts = res.districts[nextDist] || [];
+              setImpTehsil((prevT) => prevT || ts[0] || '');
+              return nextDist;
+            });
           }
           return;
         }
-        const all = await OfflineStore.getAllBills();
-        const filtered = all.filter((b) => {
-          if (fDistricts.length && !fDistricts.includes(b.district)) return false;
-          if (fTehsils.length && !fTehsils.includes(b.tehsil)) return false;
-          if (fVillages.length && !fVillages.includes(b.village)) return false;
-          if (fYears.length && !fYears.includes(String(b.year))) return false;
-          if (fSeasons.length && !fSeasons.includes(b.season)) return false;
-          if (fStatuses.length && !fStatuses.includes(b.payment_status)) return false;
-          if (fKhata && !b.khata.toLowerCase().includes(fKhata.toLowerCase())) return false;
-          if (fOwner && !b.owner.toLowerCase().includes(fOwner.toLowerCase())) return false;
-          if (fFather && !b.father.toLowerCase().includes(fFather.toLowerCase())) return false;
-          if (fPsid && !b.psid.includes(fPsid)) return false;
-          return true;
-        });
-        setBills(filtered);
-        setBillsTotal(filtered.length);
-      } catch (err) {
-        pushToast('error', err instanceof Error ? err.message : 'Failed to load bills');
-      } finally {
-        setBillsLoading(false);
-      }
-    },
-    [
-      apiFetch,
-      authToken,
-      buildFilterQs,
-      fDistricts,
-      fFather,
-      fKhata,
-      fOwner,
-      fPsid,
-      fSeasons,
-      fStatuses,
-      fTehsils,
-      fVillages,
-      fYears,
-      pushToast,
-    ]
-  );
-
-  const loadReports = useCallback(async () => {
-    if (navigator.onLine && authToken) {
-      try {
-        const rep = await apiFetch<ReportsData>('/api/reports/summary');
-        setReports(rep);
-        await OfflineStore.setMeta('last_report', rep);
-        return;
       } catch {
         // fallback to cache
       }
+      const cached = await OfflineStore.getMeta<LocationsResponse>('locations');
+      if (cached) setLocations(cached);
+    },
+    [isAuthorized, user]
+  );
+
+  const loadBills = useCallback(async () => {
+    if (!isAuthorized) return;
+    setBillsLoading(true);
+    try {
+      if (navigator.onLine) {
+        const rows = await fetchAllBillsCloud();
+        setAllBills(rows);
+        await OfflineStore.putAllBills(rows);
+        await loadLocations(rows);
+        return;
+      }
+      const cached = await OfflineStore.getAllBills();
+      setAllBills(cached);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to load bills');
+    } finally {
+      setBillsLoading(false);
     }
-    const cached = await OfflineStore.getMeta<ReportsData>('last_report');
-    if (cached) setReports(cached);
-  }, [apiFetch, authToken]);
+  }, [isAuthorized, loadLocations, pushToast]);
 
   const loadImportHistory = useCallback(async () => {
-    if (!navigator.onLine || !authToken) return;
+    if (!navigator.onLine || !isAuthorized) return;
     try {
-      const res = await apiFetch<{ items: ImportLog[] }>('/api/imports');
-      setImportHistory(res.items);
+      const items = await fetchImportsCloud();
+      setImportHistory(items);
     } catch {
       // ignore
     }
-  }, [apiFetch, authToken]);
+  }, [isAuthorized]);
 
   const loadAdmin = useCallback(async () => {
-    if (!navigator.onLine || !authToken || user?.role !== 'admin') return;
+    if (!navigator.onLine || user?.role !== 'admin') return;
     try {
-      const [uRes, cfgRes, bRes] = await Promise.all([
-        apiFetch<{ items: User[] }>('/api/admin/users'),
-        apiFetch<{
-          eabiana_api_url: string;
-          eabiana_api_key_set: boolean;
-          eabiana_api_timeout: string;
-        }>('/api/admin/settings'),
-        apiFetch<{ items: BackupFileItem[] }>('/api/admin/backups'),
+      const [users, settings] = await Promise.all([
+        fetchUsersAdminCloud(),
+        fetchAppSettingsCloud(),
       ]);
-      setUsersList(uRes.items);
-      setCfgUrl(cfgRes.eabiana_api_url || '');
-      setCfgKeySet(Boolean(cfgRes.eabiana_api_key_set));
-      setCfgKey('');
-      setCfgTimeout(cfgRes.eabiana_api_timeout || '12');
-      setBackups(bRes.items);
+      setUsersList(users);
+      setCfgUrl(settings.eabiana_api_url);
+      setCfgTimeout(settings.eabiana_api_timeout);
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Failed to load admin data');
+      pushToast('error', err instanceof Error ? err.message : 'Failed to load admin settings');
     }
-  }, [apiFetch, authToken, pushToast, user?.role]);
+  }, [pushToast, user?.role]);
 
   const syncOfflineQueue = useCallback(async () => {
-    if (!navigator.onLine || !authToken) return;
+    if (!navigator.onLine || !user || !canEdit) return;
     const ops = await OfflineStore.getQueue();
     if (ops.length === 0) return;
     try {
-      const res = await apiFetch<{ applied: number; errors: { error: string }[] }>(
-        '/api/bills/sync',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ops }),
-        }
-      );
+      const res = await syncOfflineOpsCloud(user.uid, ops);
       await OfflineStore.clearQueue();
       await refreshQueueCount();
       await loadBills();
-      await loadReports();
-      pushToast('success', `Synced ${res.applied} offline change(s).`);
+      pushToast('success', `Synced ${res.applied} offline change(s) to cloud.`);
     } catch (err) {
       pushToast('error', `Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [apiFetch, authToken, loadBills, loadReports, pushToast, refreshQueueCount]);
+  }, [canEdit, loadBills, pushToast, refreshQueueCount, user]);
 
-  // Bootstrap workspace data once authenticated
+  // Bootstrap workspace data once authenticated & approved
   useEffect(() => {
-    if (!user || !authToken) return;
-    loadLocations();
-    loadBills(true);
-    loadReports();
+    if (!isAuthorized || !user) return;
+    loadBills();
     if (user.role === 'admin') {
       loadAdmin();
     }
-  }, [user, authToken, loadLocations, loadBills, loadReports, loadAdmin]);
+  }, [isAuthorized, user, loadBills, loadAdmin]);
 
   // Auto-sync when back online
   useEffect(() => {
-    if (isOnline && authToken && queueCount > 0) {
+    if (isOnline && canEdit && queueCount > 0) {
       syncOfflineQueue();
     }
-  }, [isOnline, authToken, queueCount, syncOfflineQueue]);
+  }, [isOnline, canEdit, queueCount, syncOfflineQueue]);
+
+  // Derived filtered bills, facets & live reports
+  const facets: BillsFacets = useMemo(() => computeFacets(allBills), [allBills]);
+
+  const bills = useMemo(
+    () =>
+      filterBillsLocal(allBills, {
+        districts: fDistricts,
+        tehsils: fTehsils,
+        villages: fVillages,
+        years: fYears,
+        seasons: fSeasons,
+        statuses: fStatuses,
+        khata: fKhata,
+        owner: fOwner,
+        father: fFather,
+        psid: fPsid,
+      }),
+    [allBills, fDistricts, fTehsils, fVillages, fYears, fSeasons, fStatuses, fKhata, fOwner, fFather, fPsid]
+  );
+
+  const reports: ReportsData = useMemo(() => computeReportsFromBills(allBills), [allBills]);
 
   // Auth handlers
-  const handleSetupAdmin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleGoogleSignIn = async () => {
     setLoginError('');
     setAuthSubmitting(true);
     try {
-      const res = await fetch('/api/auth/setup-admin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: loginUsername,
-          full_name: loginFullName,
-          password: loginPassword,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Setup failed');
-      setAuthToken(data.token);
-      setUser(data.user);
-      setNeedsSetup(false);
-      setLoginPassword('');
-      await OfflineStore.setMeta('user', data.user);
+      await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      setLoginError(err instanceof Error ? err.message : 'Setup failed');
+      const msg = err instanceof Error ? err.message : 'Google sign-in failed';
+      setLoginError(msg);
     } finally {
       setAuthSubmitting(false);
     }
   };
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoginError('');
+  const handleRefreshApproval = async () => {
+    if (!auth.currentUser) return;
     setAuthSubmitting(true);
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: loginUsername, password: loginPassword }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Invalid credentials');
-      setAuthToken(data.token);
-      setUser(data.user);
-      setLoginPassword('');
-      await OfflineStore.setMeta('user', data.user);
+      const profile = await ensureUserProfile(auth.currentUser);
+      setUser(profile);
+      await OfflineStore.setMeta('user', profile);
     } catch (err) {
-      setLoginError(err instanceof Error ? err.message : 'Login failed');
+      pushToast('error', err instanceof Error ? err.message : 'Could not refresh status');
     } finally {
       setAuthSubmitting(false);
     }
@@ -559,48 +473,38 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
-      if (authToken) {
-        await apiFetch('/api/auth/logout', { method: 'POST' });
-      }
+      await signOut(auth);
     } catch {
       // ignore
     }
     await OfflineStore.setMeta('user', null);
-    setAuthToken(null);
     setUser(null);
+    setAllBills([]);
     setActiveTab('dashboard');
   };
 
-  // Switch tabs & lazy-refresh
+  // Switch tabs
   const switchTab = (tab: TabKey) => {
     setActiveTab(tab);
     setSidebarOpen(false);
-    if (tab === 'dashboard' || tab === 'reports') loadReports();
     if (tab === 'import') loadImportHistory();
-    if (tab === 'payments') loadBills();
     if (tab === 'admin' && user?.role === 'admin') loadAdmin();
   };
 
   // Save or create bill
-  const handleSaveBill = async (data: Partial<Bill>, id?: number) => {
-    if (navigator.onLine && authToken) {
+  const handleSaveBill = async (data: Partial<Bill>, id?: string) => {
+    if (!user || !canEdit) return;
+    if (navigator.onLine) {
       try {
-        await apiFetch(id ? `/api/bills/${id}` : '/api/bills', {
-          method: id ? 'PUT' : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-        });
+        await createOrUpdateBillCloud(user.uid, data, id);
         setBillModalOpen(false);
         await loadBills();
-        await loadReports();
-        pushToast('success', id ? 'Record updated.' : 'Record added.');
+        pushToast('success', id ? 'Record updated in cloud.' : 'Record added to cloud.');
         return;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Save failed';
-        if (!msg.toLowerCase().includes('fetch')) {
-          pushToast('error', msg);
-          return;
-        }
+        pushToast('error', msg);
+        return;
       }
     }
     await OfflineStore.enqueueOp({
@@ -610,87 +514,74 @@ export default function App() {
     });
     await refreshQueueCount();
     setBillModalOpen(false);
-    await loadBills();
+    const cached = await OfflineStore.getAllBills();
+    setAllBills(cached);
     pushToast('info', 'Saved to offline queue. Will sync when online.');
   };
 
   // Bulk delete
   const handleDeleteSelected = () => {
     if (selectedBillIds.length === 0) return;
+    const deletable =
+      user?.role === 'admin'
+        ? selectedBillIds
+        : selectedBillIds.filter((id) => {
+            const b = allBills.find((x) => x.id === id);
+            return b && b.payment_status !== 'Paid';
+          });
+
+    if (deletable.length === 0) {
+      pushToast('error', 'Only an Admin can delete Paid records.');
+      return;
+    }
+
     setConfirmState({
       title: 'Delete Selected Records',
-      message: `Are you sure you want to permanently delete ${selectedBillIds.length} selected bill record(s)?`,
+      message: `Are you sure you want to permanently delete ${deletable.length} selected bill record(s)?`,
       confirmLabel: 'Delete Records',
       danger: true,
       onConfirm: async () => {
-        if (navigator.onLine && authToken) {
-          try {
-            await apiFetch('/api/bills/bulk-delete', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ids: selectedBillIds }),
-            });
-            setSelectedBillIds([]);
-            await loadBills();
-            await loadReports();
-            pushToast('success', 'Selected records deleted.');
-            return;
-          } catch {
-            // fallback offline
-          }
+        if (navigator.onLine) {
+          await bulkDeleteBillsCloud(deletable);
+          setSelectedBillIds([]);
+          await loadBills();
+          pushToast('success', 'Selected records deleted from cloud.');
+          return;
         }
-        for (const id of selectedBillIds) {
+        for (const id of deletable) {
           await OfflineStore.enqueueOp({ action: 'delete', id });
         }
         setSelectedBillIds([]);
         await refreshQueueCount();
-        await loadBills();
+        const cached = await OfflineStore.getAllBills();
+        setAllBills(cached);
         pushToast('info', 'Deletions queued for offline sync.');
       },
     });
   };
 
-  // Authenticated Blob downloads (Excel, PDF, DB Backup) without window.open
-  const downloadAuthenticatedFile = async (url: string, filename: string) => {
-    try {
-      const res = await fetch(url, {
-        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
-      });
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(errText || `Download failed (${res.status})`);
-      }
-      const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = objUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Download failed');
-    }
-  };
-
   const handleViewOriginalPdf = async (bill: Bill) => {
+    if (!bill.source_pdf || !bill.source_page) {
+      pushToast('error', 'Original PDF page reference is not available for this record.');
+      return;
+    }
     try {
-      const res = await fetch(`/api/bills/${bill.id}/original-pdf`, {
-        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
-      });
-      if (!res.ok) {
-        const ct = res.headers.get('content-type') || '';
-        const errData = ct.includes('application/json') ? await res.json() : null;
-        throw new Error(errData?.detail || 'Original PDF page not available');
+      const raw = await OfflineStore.getPdfBlob(bill.source_pdf);
+      if (!raw) {
+        pushToast(
+          'info',
+          'Original PDF file is stored locally on the browser that imported it. Re-import the same PDF with "Retry failed pages" checked on this browser to view pages without duplicating PSIDs.'
+        );
+        return;
       }
-      const blob = await res.blob();
+      const bytes = await extractSinglePageFromBuffer(raw, bill.source_page);
+      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' });
       const objUrl = URL.createObjectURL(blob);
       if (pdfModalUrl) URL.revokeObjectURL(pdfModalUrl);
       setPdfModalUrl(objUrl);
       setPdfModalPsid(bill.psid);
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Failed to load PDF');
+      pushToast('error', err instanceof Error ? err.message : 'Failed to extract PDF page');
     }
   };
 
@@ -762,44 +653,43 @@ export default function App() {
     }
   };
 
-  // Import PDF submit
+  // Client-side PDF import + batch upload to Firestore
   const handleImportPdf = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user || !canEdit) return;
     if (!impFile) {
       pushToast('error', 'Please select a PDF file.');
       return;
     }
     setImporting(true);
+    setImportProgress('Reading PDF...');
     setImportSummary(null);
-    const fd = new FormData();
-    fd.append('district', impDistrict);
-    fd.append('tehsil', impTehsil);
-    fd.append('village', impVillage);
-    fd.append('allow_reimport', impReimport ? 'true' : 'false');
-    fd.append('file', impFile);
 
     try {
-      const res = await apiFetch<{
-        filename: string;
-        pages: number;
-        added: number;
-        duplicates: number;
-        errors: number;
-        failed_pages: FailedPageInfo[];
-      }>('/api/import-pdf', { method: 'POST', body: fd });
+      const existingPsids = new Set(allBills.map((b) => b.psid));
+      const res = await importPdfClientSide({
+        uid: user.uid,
+        userName: user.displayName,
+        file: impFile,
+        district: impDistrict,
+        tehsil: impTehsil,
+        village: impVillage,
+        allowReimport: impReimport,
+        existingPsids,
+        onProgress: setImportProgress,
+      });
       setImportSummary(res);
       pushToast(
         res.errors > 0 ? 'info' : 'success',
         `Imported ${res.added} bills from ${res.pages} pages (${res.duplicates} duplicates skipped, ${res.errors} errors).`
       );
       await loadBills();
-      await loadLocations();
       await loadImportHistory();
-      await loadReports();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Import failed');
     } finally {
       setImporting(false);
+      setImportProgress('');
     }
   };
 
@@ -811,22 +701,18 @@ export default function App() {
     }
     setCheckingPayments(true);
     try {
-      const res = await apiFetch<{
-        message: string;
-        checked: number;
-        paid: number;
-        unpaid: number;
-        failed: number;
-      }>('/api/payments/check', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: selectedPayIds }),
+      const targetBills =
+        selectedPayIds.length > 0
+          ? bills.filter((b) => selectedPayIds.includes(b.id))
+          : bills;
+      const res = await checkPaymentsBatchCloud({
+        selectedBills: targetBills,
+        isAdmin: user?.role === 'admin',
       });
       setPayNotice(
         `${res.message} (Checked: ${res.checked}, Paid: ${res.paid}, Unpaid: ${res.unpaid}, Failed: ${res.failed})`
       );
       await loadBills();
-      await loadReports();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Payment check failed');
     } finally {
@@ -835,25 +721,22 @@ export default function App() {
   };
 
   const handleManualStatusUpdate = async (
-    id: number,
+    id: string,
     status: PaymentStatus,
     paymentDate = '',
     paymentMethod = ''
   ) => {
+    if (!user) return;
     try {
-      await apiFetch('/api/payments/manual', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id,
-          payment_status: status,
-          payment_date: paymentDate,
-          payment_method: paymentMethod,
-        }),
+      await updatePaymentManualCloud({
+        id,
+        payment_status: status,
+        payment_date: paymentDate,
+        payment_method: paymentMethod,
+        operatorName: user.displayName,
       });
       setManualPayBill(null);
       await loadBills();
-      await loadReports();
       pushToast('success', `Marked record as ${status}.`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Update failed');
@@ -867,27 +750,23 @@ export default function App() {
       return;
     }
     setReconciling(true);
-    const fd = new FormData();
-    fd.append('district', recDistrict);
-    fd.append('tehsil', recTehsil);
-    fd.append('village', recVillage);
-    fd.append('year', recYear);
-    fd.append('season', recSeason);
-    fd.append('file', recFile);
-
     try {
-      const res = await apiFetch<{
-        excel_paid: number;
-        excel_unpaid: number;
-        matched_paid: number;
-        matched_unpaid: number;
-        possible_paid: number;
-      }>('/api/payments/reconcile-excel', { method: 'POST', body: fd });
+      const ab = await recFile.arrayBuffer();
+      const table = await parsePortalTable(ab, recFile.name);
+      const res = await reconcilePortalTableCloud({
+        allBills,
+        isAdmin: user?.role === 'admin',
+        district: recDistrict,
+        tehsil: recTehsil,
+        village: recVillage,
+        year: Number(recYear),
+        season: recSeason,
+        table,
+      });
       const msg = `Portal Rows -> Paid: ${res.excel_paid}, Unpaid: ${res.excel_unpaid} | Local Matched -> Paid: ${res.matched_paid}, Unpaid: ${res.matched_unpaid}, Possible Paid: ${res.possible_paid}`;
       setRecResult(msg);
       pushToast('success', 'Portal reconciliation completed.');
       await loadBills();
-      await loadReports();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Reconciliation failed';
       setRecResult(msg);
@@ -900,20 +779,13 @@ export default function App() {
   // Admin handlers
   const handleAddLocation = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user) return;
     try {
-      await apiFetch('/api/locations', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          district: locDistrict,
-          tehsil: locTehsil,
-          village: locVillage,
-        }),
-      });
+      await addLocationCloud(user.uid, locDistrict, locTehsil, locVillage);
       setLocDistrict('');
       setLocTehsil('');
       setLocVillage('');
-      await loadLocations();
+      await loadLocations(allBills);
       pushToast('success', 'Location added.');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Failed to add location');
@@ -922,92 +794,92 @@ export default function App() {
 
   const handleSaveApiSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user) return;
     try {
-      await apiFetch('/api/admin/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          eabiana_api_url: cfgUrl,
-          eabiana_api_key: cfgKey,
-          eabiana_api_timeout: cfgTimeout,
-        }),
-      });
-      if (cfgKey) setCfgKeySet(true);
-      setCfgKey('');
+      await saveAppSettingsCloud(user.uid, cfgUrl, cfgTimeout);
       pushToast('success', 'API settings saved.');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Failed to save API settings');
     }
   };
 
-  const handleCreateUser = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleUpdateUserRoleOrStatus = async (
+    targetUid: string,
+    updates: { role?: UserRole; isActive?: boolean }
+  ) => {
     try {
-      await apiFetch('/api/admin/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: newUsername,
-          full_name: newFullName,
-          password: newPassword,
-          role: newRole,
-        }),
-      });
-      setNewUsername('');
-      setNewFullName('');
-      setNewPassword('');
+      await updateUserAdminCloud(targetUid, updates);
       await loadAdmin();
-      pushToast('success', 'User account created.');
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Failed to create user');
-    }
-  };
-
-  const handleToggleUser = async (uid: number, nextActive: number) => {
-    try {
-      await apiFetch(`/api/admin/users/${uid}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ is_active: nextActive }),
-      });
-      await loadAdmin();
+      pushToast('success', 'User permissions updated.');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Could not update user');
     }
   };
 
-  const handleCreateBackup = async () => {
+  const handleDownloadJsonBackup = async () => {
     try {
-      const res = await apiFetch<{ name: string }>('/api/admin/backups', { method: 'POST' });
-      await loadAdmin();
-      pushToast('success', `Backup created: ${res.name}`);
+      const blob = await exportJsonBackupCloud();
+      const stamp = new Date().toISOString().slice(0, 10);
+      downloadBlob(blob, `Village_Record_Backup_${stamp}.json`);
+      pushToast('success', 'Cloud backup JSON downloaded.');
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Backup failed');
+      pushToast('error', err instanceof Error ? err.message : 'Backup export failed');
     }
   };
 
   const handleRestoreBackup = () => {
-    if (!restoreFile) {
-      pushToast('error', 'Choose a .db backup file first.');
+    if (!user || !restoreFile) {
+      pushToast('error', 'Choose a .json backup file first.');
       return;
     }
     setConfirmState({
-      title: 'Restore SQLite Database',
+      title: 'Restore Cloud Records from JSON',
       message:
-        'Restore database from this .db file? A PreRestore backup of the current database will be saved automatically first.',
-      confirmLabel: 'Restore Database',
+        'Import missing PSID records from this backup file into Firestore? Existing PSIDs will be safely skipped without overwriting.',
+      confirmLabel: 'Restore Records',
       danger: true,
       onConfirm: async () => {
-        const fd = new FormData();
-        fd.append('file', restoreFile);
-        await apiFetch('/api/admin/restore', { method: 'POST', body: fd });
-        setRestoreFile(null);
-        await loadBills(true);
-        await loadReports();
-        await loadAdmin();
-        pushToast('success', 'Database restored safely.');
+        setRestoring(true);
+        try {
+          const existingPsids = new Set(allBills.map((b) => b.psid));
+          const res = await restoreJsonBackupCloud(user.uid, restoreFile, existingPsids);
+          setRestoreFile(null);
+          await loadBills();
+          pushToast(
+            'success',
+            `Restored ${res.restoredBills} records (${res.skippedDuplicates} existing PSIDs skipped).`
+          );
+        } finally {
+          setRestoring(false);
+        }
       },
     });
+  };
+
+  const handleExportExcel = async () => {
+    try {
+      const exportRows =
+        selectedBillIds.length > 0
+          ? bills.filter((b) => selectedBillIds.includes(b.id))
+          : bills;
+      const blob = await buildExcelBlob(exportRows);
+      downloadBlob(blob, 'Abiana_Records.xlsx');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Excel export failed');
+    }
+  };
+
+  const handleExportPdf = () => {
+    try {
+      const exportRows =
+        selectedBillIds.length > 0
+          ? bills.filter((b) => selectedBillIds.includes(b.id))
+          : bills;
+      const blob = buildPdfBlob(exportRows);
+      downloadBlob(blob, 'Abiana_Records.pdf');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'PDF export failed');
+    }
   };
 
   const villageSuggestions = useMemo(() => {
@@ -1032,7 +904,6 @@ export default function App() {
     setFOwner('');
     setFFather('');
     setFPsid('');
-    loadBills(true);
   };
 
   const navItems: { key: TabKey; label: string; icon: React.ReactNode; adminOnly?: boolean }[] = [
@@ -1045,30 +916,30 @@ export default function App() {
   ];
 
   const kpiList = useMemo(() => {
-    const o = reports?.overall;
+    const o = reports.overall;
     return [
-      { label: t.kpi_bills, value: (o?.total_bills ?? 0).toLocaleString() },
-      { label: t.kpi_khatas, value: (o?.total_khatas ?? 0).toLocaleString() },
-      { label: t.kpi_before, value: `Rs. ${Number(o?.total_before ?? 0).toLocaleString()}` },
+      { label: t.kpi_bills, value: o.total_bills.toLocaleString() },
+      { label: t.kpi_khatas, value: o.total_khatas.toLocaleString() },
+      { label: t.kpi_before, value: `Rs. ${Number(o.total_before || 0).toLocaleString()}` },
       {
         label: t.kpi_paid,
-        value: `${o?.paid_count ?? 0} · Rs. ${Number(o?.paid_amount ?? 0).toLocaleString()}`,
+        value: `${o.paid_count} · Rs. ${Number(o.paid_amount || 0).toLocaleString()}`,
         tone: 'text-emerald-700',
       },
       {
         label: t.kpi_unpaid,
-        value: `${o?.unpaid_count ?? 0} · Rs. ${Number(o?.unpaid_amount ?? 0).toLocaleString()}`,
+        value: `${o.unpaid_count} · Rs. ${Number(o.unpaid_amount || 0).toLocaleString()}`,
         tone: 'text-red-700',
       },
       {
         label: t.kpi_failed,
-        value: (o?.failed_count ?? 0).toLocaleString(),
+        value: o.failed_count.toLocaleString(),
         tone: 'text-amber-700',
       },
     ];
   }, [reports, t]);
 
-  // ---------- Login / First-Run Setup View ----------
+  // ---------- Loading View ----------
   if (authLoading) {
     return (
       <div className="grid min-h-screen place-items-center bg-slate-50 p-6">
@@ -1080,6 +951,7 @@ export default function App() {
     );
   }
 
+  // ---------- Google Sign-In Gate ----------
   if (!user) {
     return (
       <div className="grid min-h-screen place-items-center bg-slate-900 p-4">
@@ -1104,70 +976,83 @@ export default function App() {
 
           <div className="mb-5">
             <h2 className="font-display text-base font-semibold text-slate-900">
-              {needsSetup ? t.setup_title : t.login_title}
+              {t.login_title}
             </h2>
-            {needsSetup && <p className="mt-1 text-xs text-slate-600">{t.setup_desc}</p>}
+            <p className="mt-1 text-xs leading-relaxed text-slate-600">
+              {lang === 'ur'
+                ? 'آپ کا تمام آبیانہ ریکارڈ محفوظ کلاؤڈ ڈیٹابیس میں محفوظ رہے گا۔ داخل ہونے کے لیے اپنے Google اکاؤنٹ سے سائن ان کریں۔'
+                : 'Sign in with your Google account to access your cloud-synced Punjab e-Abiana billing & PSID records.'}
+            </p>
           </div>
 
-          <form
-            onSubmit={needsSetup ? handleSetupAdmin : handleLogin}
-            className="space-y-4"
+          {loginError && (
+            <div className="mb-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              {loginError}
+            </div>
+          )}
+
+          <button
+            type="button"
+            disabled={authSubmitting}
+            onClick={handleGoogleSignIn}
+            className="flex w-full items-center justify-center gap-2.5 rounded-md bg-[#14532D] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#166534] disabled:opacity-50"
           >
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700">
-                {t.username}
-              </label>
-              <input
-                required
-                value={loginUsername}
-                onChange={(e) => setLoginUsername(e.target.value)}
-                className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-800 focus:outline-none focus:ring-1 focus:ring-emerald-800"
-              />
-            </div>
+            <ShieldCheck className="h-4 w-4" />
+            {authSubmitting ? '...' : t.google_signin}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
-            {needsSetup && (
+  // ---------- Pending Approval Gate ----------
+  if (!isAuthorized) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-slate-50 p-4">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-7 shadow-sm">
+          <div className="mb-5 flex items-center justify-between border-b border-slate-100 pb-4">
+            <div className="flex items-center gap-3">
+              <BrandEmblem className="h-9 w-9 shrink-0" />
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700">
-                  {t.full_name}
-                </label>
-                <input
-                  required
-                  value={loginFullName}
-                  onChange={(e) => setLoginFullName(e.target.value)}
-                  className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-800 focus:outline-none focus:ring-1 focus:ring-emerald-800"
-                />
+                <h1 className="font-display text-base font-bold text-slate-900">{t.app_title}</h1>
+                <p className="text-xs text-slate-500">{user.email || user.displayName}</p>
               </div>
-            )}
-
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700">
-                {t.password}
-              </label>
-              <input
-                required
-                type="password"
-                minLength={needsSetup ? 6 : 1}
-                value={loginPassword}
-                onChange={(e) => setLoginPassword(e.target.value)}
-                placeholder={needsSetup ? 'Minimum 6 characters' : ''}
-                className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-800 focus:outline-none focus:ring-1 focus:ring-emerald-800"
-              />
             </div>
-
-            {loginError && (
-              <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                {loginError}
-              </div>
-            )}
-
             <button
-              type="submit"
-              disabled={authSubmitting}
-              className="w-full rounded-md bg-[#14532D] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#166534] disabled:opacity-50"
+              type="button"
+              onClick={() => setLang(lang === 'ur' ? 'en' : 'ur')}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
-              {needsSetup ? t.create_admin : t.sign_in}
+              <Globe className="h-3.5 w-3.5" />
+              {lang === 'ur' ? 'English' : 'اردو'}
             </button>
-          </form>
+          </div>
+
+          <h2 className="font-display text-base font-semibold text-amber-800">{t.pending_title}</h2>
+          <p className="mt-2 text-xs leading-relaxed text-slate-600">{t.pending_desc}</p>
+          <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+            Status: <strong>{user.role}</strong> · Active: <strong>{user.isActive ? 'Yes' : 'No'}</strong>
+          </div>
+
+          <div className="mt-5 flex items-center gap-3">
+            <button
+              type="button"
+              disabled={authSubmitting}
+              onClick={handleRefreshApproval}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534] disabled:opacity-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {lang === 'ur' ? 'حیثیت چیک کریں' : 'Check Approval'}
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              {t.logout}
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -1176,7 +1061,6 @@ export default function App() {
   // ---------- Main Authenticated Workspace ----------
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900">
-      {/* Mobile sidebar backdrop */}
       {sidebarOpen && (
         <div
           className="fixed inset-0 z-30 bg-slate-900/40 lg:hidden"
@@ -1197,7 +1081,7 @@ export default function App() {
               {t.app_title}
             </div>
             <div className="truncate text-xs text-emerald-200/80">
-              {user.full_name} · {user.role}
+              {user.displayName} · {user.role}
             </div>
           </div>
         </div>
@@ -1239,7 +1123,6 @@ export default function App() {
 
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Bar Contract: Breadcrumb/Title — Connection/Sync — Primary Language Toggle */}
         <header className="no-print sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 lg:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <button
@@ -1343,7 +1226,7 @@ export default function App() {
                   <h2 className="font-display text-sm font-semibold text-slate-900">
                     {t.village_summary}
                   </h2>
-                  {user.role !== 'viewer' && (
+                  {canEdit && (
                     <button
                       type="button"
                       onClick={() => switchTab('import')}
@@ -1355,13 +1238,13 @@ export default function App() {
                   )}
                 </div>
 
-                {!reports || reports.by_village.length === 0 ? (
+                {reports.by_village.length === 0 ? (
                   <div className="p-10 text-center">
                     <p className="text-sm font-medium text-slate-800">{t.empty_records_title}</p>
                     <p className="mx-auto mt-1 max-w-md text-xs text-slate-500">
                       {t.empty_records_desc}
                     </p>
-                    {user.role !== 'viewer' && (
+                    {canEdit && (
                       <button
                         type="button"
                         onClick={() => switchTab('import')}
@@ -1502,7 +1385,7 @@ export default function App() {
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">
-                      Seasons & Status
+                      Payment Status
                     </label>
                     <select
                       multiple
@@ -1585,7 +1468,7 @@ export default function App() {
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#14532D] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#166534]"
                   >
                     <Filter className="h-3.5 w-3.5" />
-                    {t.apply_filters}
+                    Refresh Cloud
                   </button>
                   <button
                     type="button"
@@ -1594,7 +1477,7 @@ export default function App() {
                   >
                     {t.clear_filters}
                   </button>
-                  {user.role !== 'viewer' && (
+                  {canEdit && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1609,12 +1492,7 @@ export default function App() {
                   )}
                   <button
                     type="button"
-                    onClick={() => {
-                      const qs = buildFilterQs(
-                        selectedBillIds.length ? { ids: selectedBillIds.join(',') } : {}
-                      );
-                      downloadAuthenticatedFile(`/api/export/excel?${qs}`, 'Abiana_Records.xlsx');
-                    }}
+                    onClick={handleExportExcel}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
                     <FileSpreadsheet className="h-3.5 w-3.5" />
@@ -1622,12 +1500,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      const qs = buildFilterQs(
-                        selectedBillIds.length ? { ids: selectedBillIds.join(',') } : {}
-                      );
-                      downloadAuthenticatedFile(`/api/export/pdf?${qs}`, 'Abiana_Records.pdf');
-                    }}
+                    onClick={handleExportPdf}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
                     <FileText className="h-3.5 w-3.5" />
@@ -1641,7 +1514,7 @@ export default function App() {
                     <Printer className="h-3.5 w-3.5" />
                     {t.print_view}
                   </button>
-                  {user.role !== 'viewer' && selectedBillIds.length > 0 && (
+                  {canEdit && selectedBillIds.length > 0 && (
                     <button
                       type="button"
                       onClick={handleDeleteSelected}
@@ -1657,7 +1530,7 @@ export default function App() {
               <div className="rounded-lg border border-slate-200 bg-white">
                 <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3 text-xs text-slate-600">
                   <span className="font-mono-num font-medium">
-                    {bills.length} / {billsTotal} records
+                    {bills.length} / {allBills.length} records
                   </span>
                 </div>
 
@@ -1709,77 +1582,82 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {bills.map((r) => (
-                          <tr key={r.id} className="hover:bg-slate-50">
-                            <td className="no-print px-3 py-2">
-                              <input
-                                type="checkbox"
-                                checked={selectedBillIds.includes(r.id)}
-                                onChange={(e) =>
-                                  setSelectedBillIds((prev) =>
-                                    e.target.checked
-                                      ? [...prev, r.id]
-                                      : prev.filter((id) => id !== r.id)
-                                  )
-                                }
-                              />
-                            </td>
-                            <td className="px-3 py-2 whitespace-nowrap">{r.district}</td>
-                            <td className="px-3 py-2 whitespace-nowrap">{r.tehsil}</td>
-                            <td className="px-3 py-2 font-medium whitespace-nowrap">
-                              {r.village}
-                            </td>
-                            <td className="font-mono-num px-3 py-2 whitespace-nowrap">
-                              {r.year ?? ''}
-                            </td>
-                            <td className="px-3 py-2 whitespace-nowrap">{r.season}</td>
-                            <td className="font-mono-num px-3 py-2 whitespace-nowrap">
-                              {r.khata}
-                            </td>
-                            <td className="px-3 py-2 whitespace-nowrap">{r.owner}</td>
-                            <td className="px-3 py-2 whitespace-nowrap">{r.father}</td>
-                            <td className="font-mono-num px-3 py-2 whitespace-nowrap text-slate-800">
-                              {r.psid}
-                            </td>
-                            <td className="font-mono-num px-3 py-2 text-end whitespace-nowrap">
-                              {r.amount_before ?? ''}
-                            </td>
-                            <td className="font-mono-num px-3 py-2 text-end whitespace-nowrap">
-                              {r.amount_after ?? ''}
-                            </td>
-                            <td className="font-mono-num px-3 py-2 whitespace-nowrap">
-                              {r.due_date}
-                            </td>
-                            <td className="px-3 py-2">
-                              <StatusCell status={r.payment_status} />
-                            </td>
-                            <td className="no-print px-3 py-2 whitespace-nowrap">
-                              <div className="flex items-center gap-1.5">
-                                {user.role !== 'viewer' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setBillModalInitial(r);
-                                      setBillModalOpen(true);
-                                    }}
-                                    className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                                  >
-                                    Edit
-                                  </button>
-                                )}
-                                {r.source_pdf && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleViewOriginalPdf(r)}
-                                    className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                                  >
-                                    Original PDF
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
+                        {bills.map((r) => {
+                          const canModifyRow =
+                            user.role === 'admin' ||
+                            (user.role === 'operator' && r.payment_status !== 'Paid');
+                          return (
+                            <tr key={r.id} className="hover:bg-slate-50">
+                              <td className="no-print px-3 py-2">
+                                <input
+                                  type="checkbox"
+                                  checked={selectedBillIds.includes(r.id)}
+                                  onChange={(e) =>
+                                    setSelectedBillIds((prev) =>
+                                      e.target.checked
+                                        ? [...prev, r.id]
+                                        : prev.filter((id) => id !== r.id)
+                                    )
+                                  }
+                                />
+                              </td>
+                              <td className="px-3 py-2 whitespace-nowrap">{r.district}</td>
+                              <td className="px-3 py-2 whitespace-nowrap">{r.tehsil}</td>
+                              <td className="px-3 py-2 font-medium whitespace-nowrap">
+                                {r.village}
+                              </td>
+                              <td className="font-mono-num px-3 py-2 whitespace-nowrap">
+                                {r.year ?? ''}
+                              </td>
+                              <td className="px-3 py-2 whitespace-nowrap">{r.season}</td>
+                              <td className="font-mono-num px-3 py-2 whitespace-nowrap">
+                                {r.khata}
+                              </td>
+                              <td className="px-3 py-2 whitespace-nowrap">{r.owner}</td>
+                              <td className="px-3 py-2 whitespace-nowrap">{r.father}</td>
+                              <td className="font-mono-num px-3 py-2 whitespace-nowrap text-slate-800">
+                                {r.psid}
+                              </td>
+                              <td className="font-mono-num px-3 py-2 text-end whitespace-nowrap">
+                                {r.amount_before ?? ''}
+                              </td>
+                              <td className="font-mono-num px-3 py-2 text-end whitespace-nowrap">
+                                {r.amount_after ?? ''}
+                              </td>
+                              <td className="font-mono-num px-3 py-2 whitespace-nowrap">
+                                {r.due_date}
+                              </td>
+                              <td className="px-3 py-2">
+                                <StatusCell status={r.payment_status} />
+                              </td>
+                              <td className="no-print px-3 py-2 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5">
+                                  {canModifyRow && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setBillModalInitial(r);
+                                        setBillModalOpen(true);
+                                      }}
+                                      className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                    >
+                                      Edit
+                                    </button>
+                                  )}
+                                  {r.source_pdf && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleViewOriginalPdf(r)}
+                                      className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                    >
+                                      Original PDF
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1900,11 +1778,11 @@ export default function App() {
                   <div className="flex justify-end sm:col-span-2">
                     <button
                       type="submit"
-                      disabled={importing}
+                      disabled={importing || !canEdit}
                       className="inline-flex items-center gap-2 whitespace-nowrap rounded-md bg-[#14532D] px-5 py-2 text-sm font-medium text-white hover:bg-[#166534] disabled:opacity-50"
                     >
                       <Upload className="h-4 w-4" />
-                      {importing ? 'Parsing PDF pages...' : t.import_btn}
+                      {importing ? importProgress || 'Parsing PDF pages...' : t.import_btn}
                     </button>
                   </div>
                 </form>
@@ -2037,7 +1915,7 @@ export default function App() {
                 </h2>
                 <button
                   type="button"
-                  onClick={loadReports}
+                  onClick={loadBills}
                   className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -2081,7 +1959,7 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {(reports?.by_season || []).map((s, idx) => (
+                      {reports.by_season.map((s, idx) => (
                         <tr key={`${s.year}-${s.season}-${idx}`} className="hover:bg-slate-50">
                           <td className="font-mono-num px-4 py-2">{s.year ?? ''}</td>
                           <td className="px-4 py-2">{s.season}</td>
@@ -2119,7 +1997,7 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {(reports?.by_district_tehsil || []).map((d, idx) => (
+                      {reports.by_district_tehsil.map((d, idx) => (
                         <tr key={`${d.district}-${d.tehsil}-${idx}`} className="hover:bg-slate-50">
                           <td className="px-4 py-2">{d.district}</td>
                           <td className="px-4 py-2">{d.tehsil}</td>
@@ -2153,7 +2031,7 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {(reports?.by_khata || []).map((k, idx) => (
+                      {reports.by_khata.map((k, idx) => (
                         <tr key={`${k.village}-${k.khata}-${idx}`} className="hover:bg-slate-50">
                           <td className="px-4 py-2">{k.village}</td>
                           <td className="font-mono-num px-4 py-2">{k.khata}</td>
@@ -2189,7 +2067,7 @@ export default function App() {
                 </p>
 
                 <div className="mb-4 flex flex-wrap items-center gap-2">
-                  {user.role !== 'viewer' && (
+                  {canEdit && (
                     <button
                       type="button"
                       disabled={checkingPayments}
@@ -2253,74 +2131,79 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {bills.map((r) => (
-                        <tr key={r.id} className="hover:bg-slate-50">
-                          <td className="px-3 py-2">
-                            <input
-                              type="checkbox"
-                              checked={selectedPayIds.includes(r.id)}
-                              onChange={(e) =>
-                                setSelectedPayIds((prev) =>
-                                  e.target.checked
-                                    ? [...prev, r.id]
-                                    : prev.filter((id) => id !== r.id)
-                                )
-                              }
-                            />
-                          </td>
-                          <td className="px-3 py-2 whitespace-nowrap">{r.village}</td>
-                          <td className="font-mono-num px-3 py-2 whitespace-nowrap">
-                            {r.year ?? ''} {r.season}
-                          </td>
-                          <td className="font-mono-num px-3 py-2 whitespace-nowrap">{r.khata}</td>
-                          <td className="px-3 py-2 whitespace-nowrap">{r.owner}</td>
-                          <td className="font-mono-num px-3 py-2 whitespace-nowrap">{r.psid}</td>
-                          <td className="font-mono-num px-3 py-2 text-end whitespace-nowrap">
-                            {r.amount_before ?? ''}
-                          </td>
-                          <td className="px-3 py-2">
-                            <StatusCell status={r.payment_status} />
-                          </td>
-                          <td className="max-w-xs truncate px-3 py-2 text-slate-600">
-                            {[r.payment_date, r.payment_method, r.verification_note]
-                              .filter(Boolean)
-                              .join(' · ')}
-                          </td>
-                          <td className="px-3 py-2 whitespace-nowrap">
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  navigator.clipboard.writeText(r.psid);
-                                  setPayNotice(`PSID copied: ${r.psid}`);
-                                }}
-                                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                              >
-                                <Copy className="h-3 w-3" />
-                                Copy
-                              </button>
-                              {user.role !== 'viewer' && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => setManualPayBill(r)}
-                                    className="rounded bg-[#14532D] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#166534]"
-                                  >
-                                    Paid
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleManualStatusUpdate(r.id, 'Unpaid')}
-                                    className="rounded bg-red-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-800"
-                                  >
-                                    Unpaid
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                      {bills.map((r) => {
+                        const canModifyRow =
+                          user.role === 'admin' ||
+                          (user.role === 'operator' && r.payment_status !== 'Paid');
+                        return (
+                          <tr key={r.id} className="hover:bg-slate-50">
+                            <td className="px-3 py-2">
+                              <input
+                                type="checkbox"
+                                checked={selectedPayIds.includes(r.id)}
+                                onChange={(e) =>
+                                  setSelectedPayIds((prev) =>
+                                    e.target.checked
+                                      ? [...prev, r.id]
+                                      : prev.filter((id) => id !== r.id)
+                                  )
+                                }
+                              />
+                            </td>
+                            <td className="px-3 py-2 whitespace-nowrap">{r.village}</td>
+                            <td className="font-mono-num px-3 py-2 whitespace-nowrap">
+                              {r.year ?? ''} {r.season}
+                            </td>
+                            <td className="font-mono-num px-3 py-2 whitespace-nowrap">{r.khata}</td>
+                            <td className="px-3 py-2 whitespace-nowrap">{r.owner}</td>
+                            <td className="font-mono-num px-3 py-2 whitespace-nowrap">{r.psid}</td>
+                            <td className="font-mono-num px-3 py-2 text-end whitespace-nowrap">
+                              {r.amount_before ?? ''}
+                            </td>
+                            <td className="px-3 py-2">
+                              <StatusCell status={r.payment_status} />
+                            </td>
+                            <td className="max-w-xs truncate px-3 py-2 text-slate-600">
+                              {[r.payment_date, r.payment_method, r.verification_note]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </td>
+                            <td className="px-3 py-2 whitespace-nowrap">
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(r.psid);
+                                    setPayNotice(`PSID copied: ${r.psid}`);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                >
+                                  <Copy className="h-3 w-3" />
+                                  Copy
+                                </button>
+                                {canModifyRow && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => setManualPayBill(r)}
+                                      className="rounded bg-[#14532D] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#166534]"
+                                    >
+                                      Paid
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleManualStatusUpdate(r.id, 'Unpaid')}
+                                      className="rounded bg-red-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-800"
+                                    >
+                                      Unpaid
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -2408,7 +2291,7 @@ export default function App() {
                   <div className="sm:col-span-2 lg:col-span-3">
                     <button
                       type="submit"
-                      disabled={reconciling}
+                      disabled={reconciling || !canEdit}
                       className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534] disabled:opacity-50"
                     >
                       <FileSpreadsheet className="h-3.5 w-3.5" />
@@ -2483,7 +2366,7 @@ export default function App() {
                 </h2>
                 <form
                   onSubmit={handleSaveApiSettings}
-                  className="grid grid-cols-1 gap-4 sm:grid-cols-4"
+                  className="grid grid-cols-1 gap-4 sm:grid-cols-3"
                 >
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">
@@ -2493,18 +2376,6 @@ export default function App() {
                       value={cfgUrl}
                       onChange={(e) => setCfgUrl(e.target.value)}
                       placeholder="https://..."
-                      className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700">
-                      Bearer / API Key {cfgKeySet ? '(saved on server)' : ''}
-                    </label>
-                    <input
-                      type="password"
-                      value={cfgKey}
-                      onChange={(e) => setCfgKey(e.target.value)}
-                      placeholder={cfgKeySet ? 'Leave blank to keep existing' : ''}
                       className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
                     />
                   </div>
@@ -2530,101 +2401,80 @@ export default function App() {
               </div>
 
               <div className="rounded-lg border border-slate-200 bg-white p-5">
-                <h2 className="font-display mb-4 text-sm font-semibold text-slate-900">
-                  {t.admin_users}
-                </h2>
-                <form
-                  onSubmit={handleCreateUser}
-                  className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-5"
-                >
+                <div className="mb-4 flex items-center justify-between">
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700">
-                      Username
-                    </label>
-                    <input
-                      required
-                      value={newUsername}
-                      onChange={(e) => setNewUsername(e.target.value)}
-                      className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-                    />
+                    <h2 className="font-display text-sm font-semibold text-slate-900">
+                      {t.admin_users}
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      New team members sign in with Google and appear here as Pending until you assign a role and enable access.
+                    </p>
                   </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700">
-                      Full Name
-                    </label>
-                    <input
-                      required
-                      value={newFullName}
-                      onChange={(e) => setNewFullName(e.target.value)}
-                      className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700">
-                      Password
-                    </label>
-                    <input
-                      required
-                      type="password"
-                      minLength={6}
-                      value={newPassword}
-                      onChange={(e) => setNewPassword(e.target.value)}
-                      className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700">
-                      Role
-                    </label>
-                    <select
-                      value={newRole}
-                      onChange={(e) => setNewRole(e.target.value as UserRole)}
-                      className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
-                    >
-                      <option value="operator">Operator</option>
-                      <option value="admin">Admin</option>
-                      <option value="viewer">Viewer</option>
-                    </select>
-                  </div>
-                  <div className="flex items-end">
-                    <button
-                      type="submit"
-                      className="w-full whitespace-nowrap rounded-md bg-[#14532D] px-4 py-2 text-sm font-medium text-white hover:bg-[#166534]"
-                    >
-                      Create User
-                    </button>
-                  </div>
-                </form>
+                  <button
+                    type="button"
+                    onClick={loadAdmin}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Refresh
+                  </button>
+                </div>
 
                 <div className="overflow-x-auto rounded-md border border-slate-200">
                   <table className="w-full border-collapse text-xs">
                     <thead>
                       <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                        <th className="px-4 py-2.5 text-start font-semibold">Username</th>
-                        <th className="px-4 py-2.5 text-start font-semibold">Full Name</th>
+                        <th className="px-4 py-2.5 text-start font-semibold">Name</th>
+                        <th className="px-4 py-2.5 text-start font-semibold">Email</th>
                         <th className="px-4 py-2.5 text-start font-semibold">Role</th>
                         <th className="px-4 py-2.5 text-start font-semibold">Active</th>
                         <th className="px-4 py-2.5 text-start font-semibold">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {usersList.map((u) => (
-                        <tr key={u.id} className="hover:bg-slate-50">
-                          <td className="px-4 py-2 font-medium">{u.username}</td>
-                          <td className="px-4 py-2">{u.full_name}</td>
-                          <td className="px-4 py-2">{u.role}</td>
-                          <td className="px-4 py-2">{u.is_active ? 'Yes' : 'No'}</td>
-                          <td className="px-4 py-2">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleUser(u.id, u.is_active ? 0 : 1)}
-                              className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                            >
-                              {u.is_active ? 'Disable' : 'Enable'}
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                      {usersList.map((u) => {
+                        const isSelf = u.uid === user.uid;
+                        return (
+                          <tr key={u.uid} className="hover:bg-slate-50">
+                            <td className="px-4 py-2 font-medium">{u.displayName}</td>
+                            <td className="px-4 py-2 text-slate-600">{u.email || '—'}</td>
+                            <td className="px-4 py-2">
+                              <select
+                                disabled={isSelf}
+                                value={u.role}
+                                onChange={(e) =>
+                                  handleUpdateUserRoleOrStatus(u.uid, {
+                                    role: e.target.value as UserRole,
+                                    isActive: e.target.value !== 'pending',
+                                  })
+                                }
+                                className="rounded border border-slate-300 bg-white px-2 py-1 text-xs disabled:opacity-60"
+                              >
+                                <option value="pending">Pending</option>
+                                <option value="viewer">Viewer</option>
+                                <option value="operator">Operator</option>
+                                <option value="admin">Admin</option>
+                              </select>
+                            </td>
+                            <td className="px-4 py-2">{u.isActive ? 'Yes' : 'No'}</td>
+                            <td className="px-4 py-2">
+                              {!isSelf && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateUserRoleOrStatus(u.uid, {
+                                      isActive: !u.isActive,
+                                    })
+                                  }
+                                  className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                >
+                                  {u.isActive ? 'Disable' : 'Enable'}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -2634,66 +2484,29 @@ export default function App() {
                 <h2 className="font-display mb-4 text-sm font-semibold text-slate-900">
                   {t.admin_backups}
                 </h2>
-                <div className="mb-4 flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={handleCreateBackup}
-                    className="whitespace-nowrap rounded-md bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534]"
+                    onClick={handleDownloadJsonBackup}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534]"
                   >
-                    Create Server Backup Now
+                    <Download className="h-3.5 w-3.5" />
+                    Download Full JSON Backup
                   </button>
                   <input
                     type="file"
-                    accept=".db"
+                    accept=".json"
                     onChange={(e) => setRestoreFile(e.target.files?.[0] || null)}
                     className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                   />
                   <button
                     type="button"
+                    disabled={restoring}
                     onClick={handleRestoreBackup}
-                    className="whitespace-nowrap rounded-md bg-amber-600 px-4 py-2 text-xs font-medium text-white hover:bg-amber-700"
+                    className="whitespace-nowrap rounded-md bg-amber-600 px-4 py-2 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50"
                   >
-                    Restore From .db File
+                    {restoring ? 'Restoring...' : 'Restore From .json File'}
                   </button>
-                </div>
-
-                <div className="overflow-x-auto rounded-md border border-slate-200">
-                  <table className="w-full border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                        <th className="px-4 py-2.5 text-start font-semibold">File</th>
-                        <th className="px-4 py-2.5 text-end font-semibold">Size</th>
-                        <th className="px-4 py-2.5 text-start font-semibold">Modified</th>
-                        <th className="px-4 py-2.5 text-start font-semibold">Download</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {backups.map((b) => (
-                        <tr key={b.name} className="hover:bg-slate-50">
-                          <td className="font-mono-num px-4 py-2">{b.name}</td>
-                          <td className="font-mono-num px-4 py-2 text-end">
-                            {Math.round(b.size / 1024)} KB
-                          </td>
-                          <td className="font-mono-num px-4 py-2">{b.modified}</td>
-                          <td className="px-4 py-2">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                downloadAuthenticatedFile(
-                                  `/api/admin/backups/${encodeURIComponent(b.name)}`,
-                                  b.name
-                                )
-                              }
-                              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                            >
-                              <Download className="h-3 w-3" />
-                              Download .db
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
                 </div>
               </div>
             </div>

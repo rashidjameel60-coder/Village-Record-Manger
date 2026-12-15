@@ -1,0 +1,317 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'rashidjameel60@gmail.com';
+    }
+
+    function userDirExists(uid) {
+      return exists(/databases/$(database)/documents/userDirectory/$(uid));
+    }
+
+    function userDirData(uid) {
+      return get(/databases/$(database)/documents/userDirectory/$(uid)).data;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        userDirExists(request.auth.uid) &&
+        userDirData(request.auth.uid).role == 'admin' &&
+        userDirData(request.auth.uid).isActive == true
+      );
+    }
+
+    function isOperator() {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        userDirExists(request.auth.uid) &&
+        userDirData(request.auth.uid).role == 'operator' &&
+        userDirData(request.auth.uid).isActive == true
+      );
+    }
+
+    function isAuthorizedMember() {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        userDirExists(request.auth.uid) &&
+        userDirData(request.auth.uid).isActive == true &&
+        userDirData(request.auth.uid).role in ['admin', 'operator', 'viewer']
+      );
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserDirectory(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'isActive', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['admin', 'operator', 'viewer', 'pending']
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLocation(data) {
+      return data.keys().hasAll(['district', 'tehsil', 'village', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['district', 'tehsil', 'village', 'createdBy', 'createdAt'])
+        && data.district is string && data.district.size() >= 1 && data.district.size() <= 80
+        && data.tehsil is string && data.tehsil.size() >= 1 && data.tehsil.size() <= 80
+        && data.village is string && data.village.size() <= 120
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBill(data) {
+      return data.keys().hasAll([
+          'district', 'tehsil', 'village', 'year', 'season', 'khata', 'owner', 'father',
+          'psid', 'issue_date', 'due_date', 'amount_before', 'amount_after', 'area',
+          'bill_number', 'payment_status', 'payment_date', 'payment_method',
+          'verification_note', 'verified_at', 'source_pdf', 'source_page',
+          'createdBy', 'importedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'district', 'tehsil', 'village', 'year', 'season', 'khata', 'owner', 'father',
+          'psid', 'issue_date', 'due_date', 'amount_before', 'amount_after', 'area',
+          'bill_number', 'payment_status', 'payment_date', 'payment_method',
+          'verification_note', 'verified_at', 'source_pdf', 'source_page',
+          'createdBy', 'importedAt', 'updatedAt'
+        ])
+        && data.district is string && data.district.size() >= 1 && data.district.size() <= 80
+        && data.tehsil is string && data.tehsil.size() >= 1 && data.tehsil.size() <= 80
+        && data.village is string && data.village.size() >= 1 && data.village.size() <= 120
+        && (data.year == null || (data.year is int && data.year >= 1900 && data.year <= 2100))
+        && data.season in ['', 'Rabi', 'Kharif']
+        && data.khata is string && data.khata.size() <= 60
+        && data.owner is string && data.owner.size() <= 160
+        && data.father is string && data.father.size() <= 160
+        && data.psid is string && data.psid.size() >= 1 && data.psid.size() <= 40 && data.psid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.issue_date is string && data.issue_date.size() <= 30
+        && data.due_date is string && data.due_date.size() <= 30
+        && (data.amount_before == null || (data.amount_before is number && data.amount_before >= 0))
+        && (data.amount_after == null || (data.amount_after is number && data.amount_after >= 0))
+        && data.area is string && data.area.size() <= 80
+        && data.bill_number is string && data.bill_number.size() <= 60
+        && data.payment_status in ['Unverified', 'Paid', 'Unpaid', 'Verification Failed', 'Possible Paid']
+        && data.payment_date is string && data.payment_date.size() <= 30
+        && data.payment_method is string && data.payment_method.size() <= 80
+        && data.verification_note is string && data.verification_note.size() <= 300
+        && data.verified_at is string && data.verified_at.size() <= 40
+        && data.source_pdf is string && data.source_pdf.size() <= 200
+        && (data.source_page == null || (data.source_page is int && data.source_page >= 1))
+        && isValidId(data.createdBy)
+        && data.importedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidImportLog(data) {
+      return data.keys().hasAll([
+          'sha256', 'filename', 'district', 'tehsil', 'village',
+          'importedByUid', 'importedByName', 'importedAt',
+          'pages', 'added', 'duplicates', 'errors'
+        ])
+        && data.keys().hasOnly([
+          'sha256', 'filename', 'district', 'tehsil', 'village',
+          'importedByUid', 'importedByName', 'importedAt',
+          'pages', 'added', 'duplicates', 'errors'
+        ])
+        && data.sha256 is string && data.sha256.size() == 64 && data.sha256.matches('^[a-f0-9]+$')
+        && data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 200
+        && data.district is string && data.district.size() >= 1 && data.district.size() <= 80
+        && data.tehsil is string && data.tehsil.size() >= 1 && data.tehsil.size() <= 80
+        && data.village is string && data.village.size() >= 1 && data.village.size() <= 120
+        && isValidId(data.importedByUid)
+        && data.importedByName is string && data.importedByName.size() >= 1 && data.importedByName.size() <= 120
+        && data.importedAt is timestamp
+        && data.pages is int && data.pages >= 0
+        && data.added is int && data.added >= 0
+        && data.duplicates is int && data.duplicates >= 0
+        && data.errors is int && data.errors >= 0;
+    }
+
+    function isValidAppSettings(data) {
+      return data.keys().hasAll(['eabiana_api_url', 'eabiana_api_timeout', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['eabiana_api_url', 'eabiana_api_timeout', 'updatedBy', 'updatedAt'])
+        && data.eabiana_api_url is string && data.eabiana_api_url.size() <= 300
+        && data.eabiana_api_timeout is string && data.eabiana_api_timeout.size() <= 10
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /userDirectory/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid)
+        && isValidUserDirectory(incoming())
+        && incoming().uid == uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrappedAdmin() && isOwner(uid) && incoming().role == 'admin' && incoming().isActive == true) ||
+          (isOwner(uid) && incoming().role == 'pending' && incoming().isActive == false) ||
+          isAdmin()
+        );
+      allow update: if isValidId(uid)
+        && isValidUserDirectory(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && (uid != request.auth.uid || (incoming().role == 'admin' && incoming().isActive == true)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'isActive', 'updatedAt'])) ||
+          (isOwner(uid) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+    }
+
+    match /userPrivate/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid)
+        && (isOwner(uid) || isAdmin())
+        && isValidUserPrivate(incoming())
+        && incoming().uid == uid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(uid)
+        && (isOwner(uid) || isAdmin())
+        && isValidUserPrivate(incoming())
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+    }
+
+    match /locations/{locationId} {
+      allow get: if isValidId(locationId) && isAuthorizedMember();
+      allow list: if isAuthorizedMember() && resource.data.district is string;
+      allow create: if isValidId(locationId)
+        && isOperator()
+        && isValidLocation(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(locationId)
+        && isAdmin()
+        && isValidLocation(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['district', 'tehsil', 'village']);
+      allow delete: if isValidId(locationId) && isAdmin();
+    }
+
+    match /bills/{billId} {
+      allow get: if isValidId(billId) && isAuthorizedMember();
+      allow list: if isAuthorizedMember() && resource.data.psid is string;
+      allow create: if isValidId(billId)
+        && isOperator()
+        && isValidBill(incoming())
+        && incoming().psid == billId
+        && incoming().createdBy == request.auth.uid
+        && incoming().importedAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(billId)
+        && isOperator()
+        && isValidBill(incoming())
+        && incoming().psid == existing().psid
+        && incoming().createdBy == existing().createdBy
+        && incoming().importedAt == existing().importedAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Admin override (can edit any mutable field including terminal Paid bills)
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'district', 'tehsil', 'village', 'year', 'season', 'khata', 'owner', 'father',
+            'issue_date', 'due_date', 'amount_before', 'amount_after', 'area', 'bill_number',
+            'payment_status', 'payment_date', 'payment_method', 'verification_note',
+            'verified_at', 'source_pdf', 'source_page', 'updatedAt'
+          ])) ||
+          // Action 2: Operator payment verification update (blocked once terminal Paid)
+          (existing().payment_status != 'Paid' && incoming().diff(existing()).affectedKeys().hasOnly([
+            'payment_status', 'payment_date', 'payment_method', 'verification_note',
+            'verified_at', 'updatedAt'
+          ])) ||
+          // Action 3: Operator record correction (blocked once terminal Paid)
+          (existing().payment_status != 'Paid' && incoming().diff(existing()).affectedKeys().hasOnly([
+            'district', 'tehsil', 'village', 'year', 'season', 'khata', 'owner', 'father',
+            'issue_date', 'due_date', 'amount_before', 'amount_after', 'area', 'bill_number',
+            'payment_status', 'payment_date', 'payment_method', 'verification_note',
+            'verified_at', 'updatedAt'
+          ]))
+        );
+      allow delete: if isValidId(billId)
+        && isOperator()
+        && (existing().payment_status != 'Paid' || isAdmin());
+    }
+
+    match /imports/{importId} {
+      allow get: if isValidId(importId) && isAuthorizedMember();
+      allow list: if isAuthorizedMember() && resource.data.sha256 is string;
+      allow create: if isValidId(importId)
+        && isOperator()
+        && isValidImportLog(incoming())
+        && incoming().sha256 == importId
+        && incoming().importedByUid == request.auth.uid
+        && incoming().importedAt == request.time;
+      allow update: if isValidId(importId)
+        && isOperator()
+        && isValidImportLog(incoming())
+        && incoming().sha256 == existing().sha256
+        && incoming().importedByUid == existing().importedByUid
+        && incoming().importedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'added', 'duplicates', 'errors', 'pages', 'importedAt', 'importedByName'
+        ]);
+      allow delete: if isValidId(importId) && isAdmin();
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isValidId(settingId)
+        && isAdmin()
+        && isValidAppSettings(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+  }
+}

@@ -8,7 +8,7 @@ interface BillModalProps {
   saveLabel: string;
   cancelLabel: string;
   onClose: () => void;
-  onSave: (data: Partial<Bill>, id?: number) => Promise<void>;
+  onSave: (data: Partial<Bill>, id?: string) => Promise<void>;
 }
 
 const EMPTY_FORM: Partial<Bill> = {
@@ -125,6 +125,8 @@ export function BillModal({
             <label className="mb-1 block text-xs font-medium text-slate-700">Year</label>
             <input
               type="number"
+              min={1900}
+              max={2100}
               value={form.year ?? ''}
               onChange={(e) =>
                 setForm({ ...form, year: e.target.value ? Number(e.target.value) : null })
@@ -174,9 +176,12 @@ export function BillModal({
             </label>
             <input
               required
+              readOnly={isEdit}
               value={form.psid || ''}
               onChange={(e) => setForm({ ...form, psid: e.target.value })}
-              className="font-mono-num w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-800 focus:outline-none focus:ring-1 focus:ring-emerald-800"
+              className={`font-mono-num w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-800 focus:outline-none focus:ring-1 focus:ring-emerald-800 ${
+                isEdit ? 'bg-slate-100 text-slate-600' : 'bg-white'
+              }`}
             />
           </div>
 

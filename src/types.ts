@@ -1,12 +1,12 @@
-export type UserRole = 'admin' | 'operator' | 'viewer';
+export type UserRole = 'admin' | 'operator' | 'viewer' | 'pending';
 
 export interface User {
-  id: number;
-  username: string;
-  full_name: string;
+  uid: string;
+  displayName: string;
+  email?: string;
   role: UserRole;
-  is_active?: number;
-  created_at?: string;
+  isActive: boolean;
+  createdAt?: string;
 }
 
 export type PaymentStatus =
@@ -17,7 +17,7 @@ export type PaymentStatus =
   | 'Possible Paid';
 
 export interface Bill {
-  id: number;
+  id: string; // Firestore document ID = sanitized PSID
   district: string;
   tehsil: string;
   village: string;
@@ -37,19 +37,22 @@ export interface Bill {
   payment_date: string;
   payment_method: string;
   verification_note: string;
-  verified_at?: string;
-  source_pdf?: string;
-  source_page?: number | null;
+  verified_at: string;
+  source_pdf: string; // PDF SHA-256 or filename tag
+  source_page: number | null;
+  createdBy: string;
   imported_at?: string;
   updated_at?: string;
+  _importedAtRaw?: unknown;
   _pending?: boolean;
 }
 
 export interface LocationItem {
-  id: number;
+  id: string;
   district: string;
   tehsil: string;
   village: string;
+  createdBy: string;
 }
 
 export interface LocationsResponse {
@@ -67,12 +70,14 @@ export interface BillsFacets {
 }
 
 export interface ImportLog {
-  id: number;
+  id: string; // sha256
+  sha256: string;
   filename: string;
   district: string;
   tehsil: string;
   village: string;
   imported_by: string;
+  importedByUid: string;
   imported_at: string;
   pages: number;
   added: number;
@@ -141,16 +146,10 @@ export interface ReportsData {
   }[];
 }
 
-export interface BackupFileItem {
-  name: string;
-  size: number;
-  modified: string;
-}
-
 export interface OfflineOp {
   qid?: number;
   action: 'create' | 'update' | 'delete';
-  id?: number | null;
+  id?: string | null;
   data?: Partial<Bill>;
   ts?: number;
 }

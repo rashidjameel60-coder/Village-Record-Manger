@@ -6,7 +6,7 @@ interface ManualPaymentModalProps {
   open: boolean;
   bill: Bill | null;
   onClose: () => void;
-  onConfirmPaid: (id: number, paymentDate: string, paymentMethod: string) => Promise<void>;
+  onConfirmPaid: (id: string, paymentDate: string, paymentMethod: string) => Promise<void>;
 }
 
 export function ManualPaymentModal({

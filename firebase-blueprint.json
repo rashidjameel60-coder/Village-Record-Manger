@@ -1,0 +1,352 @@
+{
+  "entities": {
+    "UserDirectoryEntry": {
+      "title": "UserDirectoryEntry",
+      "description": "Role-based access profile for authenticated workspace members (non-PII).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "operator", "viewer", "pending"]
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "role", "isActive", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document storing member email address.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "Location": {
+      "title": "Location",
+      "description": "District, Tehsil, and optional Village entry for Abiana scoping.",
+      "type": "object",
+      "properties": {
+        "district": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tehsil": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "village": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["district", "tehsil", "village", "createdBy", "createdAt"]
+    },
+    "Bill": {
+      "title": "Bill",
+      "description": "Punjab e-Abiana irrigation bill record keyed by 17-digit PSID.",
+      "type": "object",
+      "properties": {
+        "district": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tehsil": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "village": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "year": {
+          "type": "integer"
+        },
+        "season": {
+          "type": "string",
+          "enum": ["", "Rabi", "Kharif"]
+        },
+        "khata": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "owner": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "father": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "psid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "issue_date": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "due_date": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "amount_before": {
+          "type": "number"
+        },
+        "amount_after": {
+          "type": "number"
+        },
+        "area": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "bill_number": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "payment_status": {
+          "type": "string",
+          "enum": ["Unverified", "Paid", "Unpaid", "Verification Failed", "Possible Paid"]
+        },
+        "payment_date": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "payment_method": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "verification_note": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "verified_at": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "source_pdf": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "source_page": {
+          "type": "integer"
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "importedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "district",
+        "tehsil",
+        "village",
+        "season",
+        "khata",
+        "owner",
+        "father",
+        "psid",
+        "issue_date",
+        "due_date",
+        "area",
+        "bill_number",
+        "payment_status",
+        "payment_date",
+        "payment_method",
+        "verification_note",
+        "verified_at",
+        "source_pdf",
+        "createdBy",
+        "importedAt",
+        "updatedAt"
+      ]
+    },
+    "ImportLog": {
+      "title": "ImportLog",
+      "description": "Audit log of a PDF batch import keyed by file SHA-256.",
+      "type": "object",
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]+$"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "district": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tehsil": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "village": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "importedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "importedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "importedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "pages": {
+          "type": "integer"
+        },
+        "added": {
+          "type": "integer"
+        },
+        "duplicates": {
+          "type": "integer"
+        },
+        "errors": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sha256",
+        "filename",
+        "district",
+        "tehsil",
+        "village",
+        "importedByUid",
+        "importedByName",
+        "importedAt",
+        "pages",
+        "added",
+        "duplicates",
+        "errors"
+      ]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Authorized verification API endpoint settings.",
+      "type": "object",
+      "properties": {
+        "eabiana_api_url": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "eabiana_api_timeout": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["eabiana_api_url", "eabiana_api_timeout", "updatedBy", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/userDirectory/{uid}": {
+      "schema": { "$ref": "#/entities/UserDirectoryEntry" },
+      "description": "RBAC role and active state per user."
+    },
+    "/userPrivate/{uid}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated email PII per user."
+    },
+    "/locations/{locationId}": {
+      "schema": { "$ref": "#/entities/Location" },
+      "description": "District, Tehsil, and Village catalog."
+    },
+    "/bills/{billId}": {
+      "schema": { "$ref": "#/entities/Bill" },
+      "description": "Abiana bill ledger indexed by PSID."
+    },
+    "/imports/{importId}": {
+      "schema": { "$ref": "#/entities/ImportLog" },
+      "description": "PDF import history keyed by SHA-256."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Admin-managed application settings."
+    }
+  }
+}

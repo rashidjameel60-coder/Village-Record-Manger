@@ -1,7 +1,7 @@
 import type { Bill, OfflineOp } from '../types';
 
 const DB_NAME = 'vrm_offline_db';
-const DB_VER = 1;
+const DB_VER = 2;
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -17,6 +17,9 @@ function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('queue')) {
         db.createObjectStore('queue', { keyPath: 'qid', autoIncrement: true });
       }
+      if (!db.objectStoreNames.contains('pdfBlobs')) {
+        db.createObjectStore('pdfBlobs', { keyPath: 'key' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -30,7 +33,9 @@ export const OfflineStore = {
     const store = tx.objectStore('bills');
     store.clear();
     for (const item of items) {
-      store.put(item);
+      // Strip Firestore Timestamp objects so IndexedDB structured clone succeeds
+      const clone: Bill = { ...item, _importedAtRaw: undefined };
+      store.put(clone);
     }
     return new Promise((resolve) => {
       tx.oncomplete = () => resolve();
@@ -79,8 +84,8 @@ export const OfflineStore = {
           bStore.put({ ...getReq.result, ...op.data });
         }
       };
-    } else if (op.action === 'create' && op.data) {
-      bStore.put({ ...op.data, id: -Date.now(), _pending: true });
+    } else if (op.action === 'create' && op.data?.psid) {
+      bStore.put({ ...op.data, id: op.data.psid, _pending: true });
     }
   },
 
@@ -100,6 +105,28 @@ export const OfflineStore = {
     return new Promise((resolve) => {
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+    });
+  },
+
+  async putPdfBlob(key: string, buffer: ArrayBuffer): Promise<void> {
+    const db = await openDB();
+    const tx = db.transaction('pdfBlobs', 'readwrite');
+    tx.objectStore('pdfBlobs').put({ key, buffer, savedAt: Date.now() });
+    return new Promise((resolve) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  },
+
+  async getPdfBlob(key: string): Promise<ArrayBuffer | null> {
+    const db = await openDB();
+    return new Promise((resolve) => {
+      const req = db.transaction('pdfBlobs', 'readonly').objectStore('pdfBlobs').get(key);
+      req.onsuccess = () => {
+        const res = req.result as { buffer?: ArrayBuffer } | undefined;
+        resolve(res?.buffer ?? null);
+      };
+      req.onerror = () => resolve(null);
     });
   },
 };
