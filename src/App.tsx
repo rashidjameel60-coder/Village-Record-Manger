@@ -1,5 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth';
 import {
   AlertCircle,
   BarChart3,
@@ -8,6 +15,8 @@ import {
   Copy,
   Database,
   Download,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   FileText,
   FileUp,
@@ -15,6 +24,7 @@ import {
   Globe,
   LayoutDashboard,
   LogOut,
+  Mail,
   Menu,
   Plus,
   Printer,
@@ -23,6 +33,7 @@ import {
   ShieldCheck,
   Trash2,
   Upload,
+  UserPlus,
   X,
   XCircle,
 } from 'lucide-react';
@@ -39,6 +50,8 @@ import {
   computeFacets,
   computeReportsFromBills,
   createOrUpdateBillCloud,
+  createUserAdminCloud,
+  deleteUserAdminCloud,
   ensureUserProfile,
   exportJsonBackupCloud,
   fetchAllBillsCloud,
@@ -48,6 +61,7 @@ import {
   fetchUsersAdminCloud,
   filterBillsLocal,
   importPdfClientSide,
+  mapFirebaseAuthError,
   reconcilePortalTableCloud,
   restoreJsonBackupCloud,
   saveAppSettingsCloud,
@@ -158,8 +172,13 @@ export default function App() {
 
   // Firebase Auth state
   const [user, setUser] = useState<User | null>(null);
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [loginError, setLoginError] = useState('');
+  const [loginNotice, setLoginNotice] = useState('');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
   // Navigation & network
@@ -262,6 +281,13 @@ export default function App() {
   const [cfgUrl, setCfgUrl] = useState('');
   const [cfgTimeout, setCfgTimeout] = useState('12');
   const [usersList, setUsersList] = useState<User[]>([]);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [newUserRole, setNewUserRole] = useState<Exclude<UserRole, 'pending'>>('operator');
+  const [showNewUserPassword, setShowNewUserPassword] = useState(false);
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [createUserNotice, setCreateUserNotice] = useState('');
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restoring, setRestoring] = useState(false);
 
@@ -285,9 +311,17 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setUser(null);
+        setUnverifiedEmail(null);
         setAuthLoading(false);
         return;
       }
+      if (!fbUser.emailVerified) {
+        setUser(null);
+        setUnverifiedEmail(fbUser.email || 'user');
+        setAuthLoading(false);
+        return;
+      }
+      setUnverifiedEmail(null);
       try {
         const profile = await ensureUserProfile(fbUser);
         setUser(profile);
@@ -456,12 +490,89 @@ export default function App() {
   // Auth handlers
   const handleGoogleSignIn = async () => {
     setLoginError('');
+    setLoginNotice('');
     setAuthSubmitting(true);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed';
-      setLoginError(msg);
+      setLoginError(mapFirebaseAuthError(err));
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleEmailSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError('');
+    setLoginNotice('');
+    const email = loginEmail.trim();
+    if (!email || !loginPassword) {
+      setLoginError('Email and password are required.');
+      return;
+    }
+    setAuthSubmitting(true);
+    try {
+      await signInWithEmailAndPassword(auth, email, loginPassword);
+      setLoginPassword('');
+    } catch (err) {
+      setLoginError(mapFirebaseAuthError(err));
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    setLoginError('');
+    setLoginNotice('');
+    const email = loginEmail.trim();
+    if (!email) {
+      setLoginError('Enter your email address first to reset password.');
+      return;
+    }
+    setAuthSubmitting(true);
+    try {
+      await sendPasswordResetEmail(auth, email);
+      setLoginNotice(`Password reset link sent to ${email}.`);
+    } catch (err) {
+      setLoginError(mapFirebaseAuthError(err));
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleCheckEmailVerified = async () => {
+    if (!auth.currentUser) return;
+    setLoginError('');
+    setLoginNotice('');
+    setAuthSubmitting(true);
+    try {
+      await auth.currentUser.reload();
+      if (!auth.currentUser.emailVerified) {
+        setLoginError('Email is not verified yet. Please click the verification link in your inbox (check Spam folder too).');
+        return;
+      }
+      await auth.currentUser.getIdToken(true);
+      const profile = await ensureUserProfile(auth.currentUser);
+      setUnverifiedEmail(null);
+      setUser(profile);
+      await OfflineStore.setMeta('user', profile);
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Verification check failed');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    if (!auth.currentUser) return;
+    setLoginError('');
+    setLoginNotice('');
+    setAuthSubmitting(true);
+    try {
+      await sendEmailVerification(auth.currentUser);
+      setLoginNotice(`Verification email resent to ${auth.currentUser.email || unverifiedEmail}.`);
+    } catch (err) {
+      setLoginError(mapFirebaseAuthError(err));
     } finally {
       setAuthSubmitting(false);
     }
@@ -489,6 +600,7 @@ export default function App() {
     }
     await OfflineStore.setMeta('user', null);
     setUser(null);
+    setUnverifiedEmail(null);
     setAllBills([]);
     setActiveTab('dashboard');
   };
@@ -916,6 +1028,54 @@ export default function App() {
     }
   };
 
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreateUserNotice('');
+    setCreatingUser(true);
+    try {
+      const res = await createUserAdminCloud({
+        displayName: newUserName,
+        email: newUserEmail,
+        password: newUserPassword,
+        role: newUserRole,
+      });
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserPassword('');
+      setNewUserRole('operator');
+      await loadAdmin();
+      const msg = res.verificationSent
+        ? `User "${res.user.displayName}" (${res.user.role}) created. Verification link sent to ${res.user.email}.`
+        : `User "${res.user.displayName}" (${res.user.role}) created.`;
+      setCreateUserNotice(msg);
+      pushToast('success', msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not create user';
+      setCreateUserNotice(msg);
+      pushToast('error', msg);
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handleDeleteUser = (target: User) => {
+    setConfirmState({
+      title: 'Remove Team Member',
+      message: `Revoke workspace access and remove "${target.displayName}" (${target.email || target.uid}) from the user directory?`,
+      confirmLabel: 'Remove User',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await deleteUserAdminCloud(target.uid);
+          await loadAdmin();
+          pushToast('success', `Removed ${target.displayName} from workspace.`);
+        } catch (err) {
+          pushToast('error', err instanceof Error ? err.message : 'Could not remove user');
+        }
+      },
+    });
+  };
+
   const handleDownloadJsonBackup = async () => {
     try {
       const blob = await exportJsonBackupCloud();
@@ -1051,7 +1211,81 @@ export default function App() {
     );
   }
 
-  // ---------- Google Sign-In Gate ----------
+  // ---------- Email Verification Gate ----------
+  if (!user && unverifiedEmail) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-slate-50 p-4">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-7 shadow-sm">
+          <div className="mb-5 flex items-center justify-between border-b border-slate-100 pb-4">
+            <div className="flex items-center gap-3">
+              <BrandEmblem className="h-9 w-9 shrink-0" />
+              <div>
+                <h1 className="font-display text-base font-bold text-slate-900">{t.app_title}</h1>
+                <p className="text-xs text-slate-500">{unverifiedEmail}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLang(lang === 'ur' ? 'en' : 'ur')}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Globe className="h-3.5 w-3.5" />
+              {lang === 'ur' ? 'English' : 'اردو'}
+            </button>
+          </div>
+
+          <h2 className="font-display text-base font-semibold text-amber-800">
+            {t.verify_email_title}
+          </h2>
+          <p className="mt-2 text-xs leading-relaxed text-slate-600">{t.verify_email_desc}</p>
+
+          {loginError && (
+            <div className="mt-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              {loginError}
+            </div>
+          )}
+          {loginNotice && (
+            <div className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+              {loginNotice}
+            </div>
+          )}
+
+          <div className="mt-5 flex flex-col gap-2.5">
+            <button
+              type="button"
+              disabled={authSubmitting}
+              onClick={handleCheckEmailVerified}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534] disabled:opacity-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t.check_verify_btn}
+            </button>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={authSubmitting}
+                onClick={handleResendVerification}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Mail className="h-3.5 w-3.5" />
+                {t.resend_verify_btn}
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                {t.logout}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ---------- Sign-In Gate (Email/Password + Google) ----------
   if (!user) {
     return (
       <div className="grid min-h-screen place-items-center bg-slate-900 p-4">
@@ -1074,14 +1308,14 @@ export default function App() {
             </button>
           </div>
 
-          <div className="mb-5">
+          <div className="mb-4">
             <h2 className="font-display text-base font-semibold text-slate-900">
               {t.login_title}
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-600">
               {lang === 'ur'
-                ? 'آپ کا تمام آبیانہ ریکارڈ محفوظ کلاؤڈ ڈیٹابیس میں محفوظ رہے گا۔ داخل ہونے کے لیے اپنے Google اکاؤنٹ سے سائن ان کریں۔'
-                : 'Sign in with your Google account to access your cloud-synced Punjab e-Abiana billing & PSID records.'}
+                ? 'آپ کا تمام آبیانہ ریکارڈ محفوظ کلاؤڈ ڈیٹابیس میں محفوظ رہے گا۔ ای میل/پاس ورڈ یا Google اکاؤنٹ سے سائن ان کریں۔'
+                : 'Sign in with your assigned email & password or your Google account to access Punjab e-Abiana billing & PSID records.'}
             </p>
           </div>
 
@@ -1090,14 +1324,82 @@ export default function App() {
               {loginError}
             </div>
           )}
+          {loginNotice && (
+            <div className="mb-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+              {loginNotice}
+            </div>
+          )}
+
+          <form onSubmit={handleEmailSignIn} className="space-y-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">
+                {t.email_label}
+              </label>
+              <input
+                type="email"
+                required
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                placeholder="name@example.com"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="block text-xs font-medium text-slate-700">
+                  {t.password_label}
+                </label>
+                <button
+                  type="button"
+                  disabled={authSubmitting}
+                  onClick={handleForgotPassword}
+                  className="text-[11px] font-medium text-[#14532D] hover:underline"
+                >
+                  {t.forgot_password}
+                </button>
+              </div>
+              <div className="relative">
+                <input
+                  type={showLoginPassword ? 'text' : 'password'}
+                  required
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="••••••"
+                  className="w-full rounded-md border border-slate-300 px-3 py-2 pe-9 text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowLoginPassword((v) => !v)}
+                  className="absolute inset-y-0 end-0 flex items-center px-2.5 text-slate-400 hover:text-slate-600"
+                  aria-label="Toggle password"
+                >
+                  {showLoginPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="flex w-full items-center justify-center gap-2 rounded-md bg-[#14532D] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#166534] disabled:opacity-50"
+            >
+              <Mail className="h-4 w-4" />
+              {authSubmitting ? '...' : t.email_signin_btn}
+            </button>
+          </form>
+
+          <div className="my-4 flex items-center gap-3 text-xs text-slate-400">
+            <div className="h-px flex-1 bg-slate-200" />
+            <span>{lang === 'ur' ? 'یا' : 'OR'}</span>
+            <div className="h-px flex-1 bg-slate-200" />
+          </div>
 
           <button
             type="button"
             disabled={authSubmitting}
             onClick={handleGoogleSignIn}
-            className="flex w-full items-center justify-center gap-2.5 rounded-md bg-[#14532D] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#166534] disabled:opacity-50"
+            className="flex w-full items-center justify-center gap-2.5 rounded-md border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50"
           >
-            <ShieldCheck className="h-4 w-4" />
+            <ShieldCheck className="h-4 w-4 text-[#14532D]" />
             {authSubmitting ? '...' : t.google_signin}
           </button>
         </div>
@@ -2569,7 +2871,7 @@ export default function App() {
                       {t.admin_users}
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-500">
-                      New team members sign in with Google and appear here as Pending until you assign a role and enable access.
+                      Create staff accounts directly with Email &amp; Password, or approve team members who sign in with Google.
                     </p>
                   </div>
                   <button
@@ -2581,6 +2883,101 @@ export default function App() {
                     Refresh
                   </button>
                 </div>
+
+                {/* Create New User Form */}
+                <form
+                  onSubmit={handleCreateUser}
+                  className="mb-5 rounded-md border border-slate-200 bg-slate-50 p-4"
+                >
+                  <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-slate-900">
+                    <UserPlus className="h-4 w-4 text-[#14532D]" />
+                    <span>{t.create_user_title}</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">
+                        Full Name
+                      </label>
+                      <input
+                        required
+                        value={newUserName}
+                        onChange={(e) => setNewUserName(e.target.value)}
+                        placeholder="e.g. Muhammad Ali"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">
+                        Email
+                      </label>
+                      <input
+                        required
+                        type="email"
+                        value={newUserEmail}
+                        onChange={(e) => setNewUserEmail(e.target.value)}
+                        placeholder="staff@example.com"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">
+                        Password (min 6)
+                      </label>
+                      <div className="relative">
+                        <input
+                          required
+                          minLength={6}
+                          type={showNewUserPassword ? 'text' : 'password'}
+                          value={newUserPassword}
+                          onChange={(e) => setNewUserPassword(e.target.value)}
+                          placeholder="••••••"
+                          className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 pe-9 text-sm"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNewUserPassword((v) => !v)}
+                          className="absolute inset-y-0 end-0 flex items-center px-2.5 text-slate-400 hover:text-slate-600"
+                          aria-label="Toggle password"
+                        >
+                          {showNewUserPassword ? (
+                            <EyeOff className="h-4 w-4" />
+                          ) : (
+                            <Eye className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">
+                        Role
+                      </label>
+                      <select
+                        value={newUserRole}
+                        onChange={(e) =>
+                          setNewUserRole(e.target.value as Exclude<UserRole, 'pending'>)
+                        }
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+                      >
+                        <option value="viewer">Viewer (Read Only)</option>
+                        <option value="operator">Operator (Import &amp; Edit)</option>
+                        <option value="admin">Admin (Full Access)</option>
+                      </select>
+                    </div>
+                    <div className="flex items-end">
+                      <button
+                        type="submit"
+                        disabled={creatingUser}
+                        className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-md bg-[#14532D] px-4 py-2 text-sm font-medium text-white hover:bg-[#166534] disabled:opacity-50"
+                      >
+                        <UserPlus className="h-4 w-4" />
+                        {creatingUser ? 'Creating...' : t.create_user_btn}
+                      </button>
+                    </div>
+                  </div>
+                  {createUserNotice && (
+                    <p className="mt-3 text-xs font-medium text-slate-700">{createUserNotice}</p>
+                  )}
+                </form>
 
                 <div className="overflow-x-auto rounded-md border border-slate-200">
                   <table className="w-full border-collapse text-xs">
@@ -2621,17 +3018,26 @@ export default function App() {
                             <td className="px-4 py-2">{u.isActive ? 'Yes' : 'No'}</td>
                             <td className="px-4 py-2">
                               {!isSelf && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleUpdateUserRoleOrStatus(u.uid, {
-                                      isActive: !u.isActive,
-                                    })
-                                  }
-                                  className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                                >
-                                  {u.isActive ? 'Disable' : 'Enable'}
-                                </button>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleUpdateUserRoleOrStatus(u.uid, {
+                                        isActive: !u.isActive,
+                                      })
+                                    }
+                                    className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                  >
+                                    {u.isActive ? 'Disable' : 'Enable'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteUser(u)}
+                                    className="rounded border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
+                                  >
+                                    Remove
+                                  </button>
+                                </div>
                               )}
                             </td>
                           </tr>

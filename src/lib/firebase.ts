@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { getApps, initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -8,6 +8,13 @@ export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function getSecondaryAuth() {
+  const name = 'vrm-user-creator';
+  const existing = getApps().find((a) => a.name === name);
+  const secondaryApp = existing ?? initializeApp(firebaseConfig, name);
+  return getAuth(secondaryApp);
+}
 
 export enum OperationType {
   CREATE = 'create',

@@ -1,4 +1,10 @@
-import type { User as FirebaseUser } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  sendEmailVerification,
+  signOut,
+  updateProfile,
+  type User as FirebaseUser,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -14,7 +20,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, getSecondaryAuth, handleFirestoreError, OperationType } from './firebase';
 import {
   extractPdfPagesBrowser,
   norm,
@@ -1319,6 +1325,119 @@ export async function updateUserAdminCloud(
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `userDirectory/${targetUid}`);
+  }
+}
+
+export function mapFirebaseAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  switch (code) {
+    case 'auth/operation-not-allowed':
+      return 'Email/Password sign-in is not enabled yet in Firebase Console (Authentication → Sign-in method → Email/Password).';
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists.';
+    case 'auth/invalid-email':
+      return 'Please enter a valid email address.';
+    case 'auth/weak-password':
+      return 'Password must be at least 6 characters.';
+    case 'auth/user-not-found':
+    case 'auth/wrong-password':
+    case 'auth/invalid-credential':
+      return 'Invalid email or password.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a minute and try again.';
+    default:
+      return err instanceof Error ? err.message : 'Authentication request failed.';
+  }
+}
+
+export async function createUserAdminCloud(params: {
+  displayName: string;
+  email: string;
+  password: string;
+  role: Exclude<UserRole, 'pending'>;
+}): Promise<{ user: User; verificationSent: boolean }> {
+  const safeName = clip(params.displayName, 120);
+  const safeEmail = clip(params.email, 200).toLowerCase();
+  const password = params.password;
+  const role: Exclude<UserRole, 'pending'> =
+    params.role === 'admin' || params.role === 'operator' || params.role === 'viewer'
+      ? params.role
+      : 'viewer';
+
+  if (!safeName) throw new Error('Full name is required');
+  if (!safeEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(safeEmail)) {
+    throw new Error('Valid email address is required');
+  }
+  if (!password || password.length < 6) {
+    throw new Error('Password must be at least 6 characters');
+  }
+
+  const secondaryAuth = getSecondaryAuth();
+  let newUid = '';
+  let verificationSent = false;
+
+  try {
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, safeEmail, password);
+    newUid = cred.user.uid;
+    await updateProfile(cred.user, { displayName: safeName }).catch(() => {});
+    try {
+      await sendEmailVerification(cred.user);
+      verificationSent = true;
+    } catch {
+      verificationSent = false;
+    }
+  } catch (err) {
+    throw new Error(mapFirebaseAuthError(err));
+  } finally {
+    await signOut(secondaryAuth).catch(() => {});
+  }
+
+  try {
+    await setDoc(doc(db, 'userDirectory', newUid), {
+      uid: newUid,
+      displayName: safeName,
+      role,
+      isActive: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `userDirectory/${newUid}`);
+  }
+
+  try {
+    await setDoc(doc(db, 'userPrivate', newUid), {
+      uid: newUid,
+      email: safeEmail,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `userPrivate/${newUid}`);
+  }
+
+  return {
+    user: {
+      uid: newUid,
+      displayName: safeName,
+      email: safeEmail,
+      role,
+      isActive: true,
+    },
+    verificationSent,
+  };
+}
+
+export async function deleteUserAdminCloud(targetUid: string): Promise<void> {
+  try {
+    await Promise.all([
+      deleteDoc(doc(db, 'userDirectory', targetUid)),
+      deleteDoc(doc(db, 'userPrivate', targetUid)),
+    ]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `userDirectory/${targetUid}`);
   }
 }
 
