@@ -224,7 +224,7 @@ service cloud.firestore {
 
     match /locations/{locationId} {
       allow get: if isValidId(locationId) && isAuthorizedMember();
-      allow list: if isAuthorizedMember() && resource.data.district is string;
+      allow list: if isAuthorizedMember();
       allow create: if isValidId(locationId)
         && isOperator()
         && isValidLocation(incoming())
@@ -241,7 +241,7 @@ service cloud.firestore {
 
     match /bills/{billId} {
       allow get: if isValidId(billId) && isAuthorizedMember();
-      allow list: if isAuthorizedMember() && resource.data.psid is string;
+      allow list: if isAuthorizedMember();
       allow create: if isValidId(billId)
         && isOperator()
         && isValidBill(incoming())
@@ -284,7 +284,7 @@ service cloud.firestore {
 
     match /imports/{importId} {
       allow get: if isValidId(importId) && isAuthorizedMember();
-      allow list: if isAuthorizedMember() && resource.data.sha256 is string;
+      allow list: if isAuthorizedMember();
       allow create: if isValidId(importId)
         && isOperator()
         && isValidImportLog(incoming())
