@@ -212,12 +212,12 @@ export default function App() {
   const [pdfModalPsid, setPdfModalPsid] = useState('');
   const [manualPayBill, setManualPayBill] = useState<Bill | null>(null);
 
-  // PDF Import state
+  // PDF Import state (supports single or multi-PDF batch upload)
   const [impDistrict, setImpDistrict] = useState('');
   const [impTehsil, setImpTehsil] = useState('');
   const [impVillage, setImpVillage] = useState('');
   const [impReimport, setImpReimport] = useState(false);
-  const [impFile, setImpFile] = useState<File | null>(null);
+  const [impFiles, setImpFiles] = useState<File[]>([]);
   const [impDetecting, setImpDetecting] = useState(false);
   const [impDetected, setImpDetected] = useState<PdfInspectResult | null>(null);
   const [importing, setImporting] = useState(false);
@@ -228,7 +228,17 @@ export default function App() {
     added: number;
     duplicates: number;
     errors: number;
-    failed_pages: FailedPageInfo[];
+    failed_pages: (FailedPageInfo & { filename?: string; village?: string })[];
+    files?: {
+      filename: string;
+      village: string;
+      pages: number;
+      added: number;
+      duplicates: number;
+      errors: number;
+      status: 'ok' | 'error';
+      message?: string;
+    }[];
   } | null>(null);
   const impFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -585,15 +595,17 @@ export default function App() {
     }
   };
 
-  // Inspect Page 1 of selected PDF to auto-fill District, Tehsil, and Village
-  const handleSelectImportPdf = async (file: File | null) => {
-    setImpFile(file);
+  // Inspect Page 1 of selected PDF(s) to auto-fill District, Tehsil, and Village
+  const handleSelectImportPdf = async (fileList: FileList | null) => {
+    const files = Array.from(fileList || []);
+    setImpFiles(files);
     setImpDetected(null);
-    if (!file) return;
+    if (files.length === 0) return;
 
+    const firstFile = files[0];
     setImpDetecting(true);
     try {
-      const info = await inspectPdfMetadata(file);
+      const info = await inspectPdfMetadata(firstFile);
       setImpDetected(info);
 
       let resolvedDistrict = impDistrict;
@@ -643,45 +655,133 @@ export default function App() {
         if (ts.length > 0) setImpTehsil(ts[0]);
       }
 
-      const fallbackVillage = file.name.replace(/\.pdf$/i, '').trim();
-      setImpVillage(info.village || fallbackVillage);
+      if (files.length === 1) {
+        const fallbackVillage = firstFile.name.replace(/\.pdf$/i, '').trim();
+        setImpVillage(info.village || fallbackVillage);
+      } else {
+        setImpVillage('');
+      }
     } catch {
-      const fallbackVillage = file.name.replace(/\.pdf$/i, '').trim();
-      if (fallbackVillage) setImpVillage((prev) => prev || fallbackVillage);
+      if (files.length === 1) {
+        const fallbackVillage = firstFile.name.replace(/\.pdf$/i, '').trim();
+        if (fallbackVillage) setImpVillage((prev) => prev || fallbackVillage);
+      }
     } finally {
       setImpDetecting(false);
     }
   };
 
-  // Client-side PDF import + batch upload to Firestore
+  // Client-side single or multi-PDF batch import + upload to Firestore
   const handleImportPdf = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !canEdit) return;
-    if (!impFile) {
-      pushToast('error', 'Please select a PDF file.');
+    if (impFiles.length === 0) {
+      pushToast('error', 'Please select one or more PDF files.');
       return;
     }
     setImporting(true);
-    setImportProgress('Reading PDF...');
+    setImportProgress('Starting import...');
     setImportSummary(null);
 
     try {
       const existingPsids = new Set(allBills.map((b) => b.psid));
-      const res = await importPdfClientSide({
-        uid: user.uid,
-        userName: user.displayName,
-        file: impFile,
-        district: impDistrict,
-        tehsil: impTehsil,
-        village: impVillage,
-        allowReimport: impReimport,
-        existingPsids,
-        onProgress: setImportProgress,
+      const isBatch = impFiles.length > 1;
+      let totalPages = 0;
+      let totalAdded = 0;
+      let totalDuplicates = 0;
+      let totalErrors = 0;
+      const allFailed: (FailedPageInfo & { filename?: string; village?: string })[] = [];
+      const perFileResults: {
+        filename: string;
+        village: string;
+        pages: number;
+        added: number;
+        duplicates: number;
+        errors: number;
+        status: 'ok' | 'error';
+        message?: string;
+      }[] = [];
+
+      for (let i = 0; i < impFiles.length; i++) {
+        const f = impFiles[i];
+        const prefix = isBatch ? `[${i + 1}/${impFiles.length}] ${f.name}: ` : '';
+        try {
+          let targetDistrict = impDistrict;
+          let targetTehsil = impTehsil;
+          let targetVillage = impVillage;
+
+          if (isBatch) {
+            setImportProgress(`${prefix}Detecting District, Tehsil & Village...`);
+            try {
+              const meta = await inspectPdfMetadata(f);
+              targetDistrict = meta.district || impDistrict;
+              targetTehsil = meta.tehsil || impTehsil;
+              targetVillage = meta.village || f.name.replace(/\.pdf$/i, '').trim();
+            } catch {
+              targetVillage = f.name.replace(/\.pdf$/i, '').trim();
+            }
+          }
+
+          const res = await importPdfClientSide({
+            uid: user.uid,
+            userName: user.displayName,
+            file: f,
+            district: targetDistrict,
+            tehsil: targetTehsil,
+            village: targetVillage,
+            allowReimport: impReimport,
+            existingPsids,
+            onProgress: (msg) => setImportProgress(`${prefix}${msg}`),
+          });
+
+          totalPages += res.pages;
+          totalAdded += res.added;
+          totalDuplicates += res.duplicates;
+          totalErrors += res.errors;
+          for (const fp of res.failed_pages) {
+            allFailed.push({ ...fp, filename: res.filename, village: res.village });
+          }
+          perFileResults.push({
+            filename: res.filename,
+            village: res.village,
+            pages: res.pages,
+            added: res.added,
+            duplicates: res.duplicates,
+            errors: res.errors,
+            status: 'ok',
+          });
+        } catch (fileErr) {
+          totalErrors++;
+          const msg = fileErr instanceof Error ? fileErr.message : 'Import failed';
+          perFileResults.push({
+            filename: f.name,
+            village: f.name.replace(/\.pdf$/i, '').trim(),
+            pages: 0,
+            added: 0,
+            duplicates: 0,
+            errors: 1,
+            status: 'error',
+            message: msg,
+          });
+          if (!isBatch) {
+            throw fileErr;
+          }
+        }
+      }
+
+      setImportSummary({
+        filename: isBatch ? `${impFiles.length} PDF files` : perFileResults[0]?.filename || impFiles[0].name,
+        pages: totalPages,
+        added: totalAdded,
+        duplicates: totalDuplicates,
+        errors: totalErrors,
+        failed_pages: allFailed,
+        files: isBatch ? perFileResults : undefined,
       });
-      setImportSummary(res);
+
       pushToast(
-        res.errors > 0 ? 'info' : 'success',
-        `Imported ${res.added} bills from ${res.pages} pages (${res.duplicates} duplicates skipped, ${res.errors} errors).`
+        totalErrors > 0 ? 'info' : 'success',
+        `Imported ${totalAdded} bills across ${impFiles.length} PDF(s) (${totalPages} pages, ${totalDuplicates} duplicates skipped, ${totalErrors} errors).`
       );
       await loadBills();
       await loadImportHistory();
@@ -1718,34 +1818,47 @@ export default function App() {
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">
-                      Village (e.g. 130/9L)
+                      Village {impFiles.length > 1 ? '(Auto per PDF)' : '(e.g. 130/9L)'}
                     </label>
                     <input
-                      required
+                      required={impFiles.length <= 1}
+                      disabled={impFiles.length > 1}
                       list="village-datalist"
-                      value={impVillage}
+                      value={impFiles.length > 1 ? '' : impVillage}
                       onChange={(e) => setImpVillage(e.target.value)}
-                      placeholder="130/9L"
-                      className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
+                      placeholder={
+                        impFiles.length > 1
+                          ? `${impFiles.length} PDFs — auto-detected`
+                          : '130/9L'
+                      }
+                      className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-100 disabled:text-slate-500"
                     />
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">
-                      PDF File
+                      PDF File(s) — Single or Multiple
                     </label>
                     <input
                       ref={impFileInputRef}
                       required
+                      multiple
                       type="file"
                       accept=".pdf"
-                      onChange={(e) => handleSelectImportPdf(e.target.files?.[0] || null)}
+                      onChange={(e) => handleSelectImportPdf(e.target.files)}
                       className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
                     />
                   </div>
-                  {(impDetecting || impDetected) && (
+                  {(impDetecting || impDetected || impFiles.length > 1) && (
                     <div className="text-xs text-slate-600 sm:col-span-2 lg:col-span-4">
                       {impDetecting ? (
                         <span>Reading Page 1 details from PDF...</span>
+                      ) : impFiles.length > 1 ? (
+                        <span>
+                          <strong className="text-slate-900">
+                            {impFiles.length} PDF files selected
+                          </strong>{' '}
+                          · District, Tehsil &amp; Village will be auto-detected from Page 1 of each PDF (with form/filename fallback).
+                        </span>
                       ) : impDetected ? (
                         <span>
                           Auto-detected from PDF:{' '}
@@ -1782,7 +1895,11 @@ export default function App() {
                       className="inline-flex items-center gap-2 whitespace-nowrap rounded-md bg-[#14532D] px-5 py-2 text-sm font-medium text-white hover:bg-[#166534] disabled:opacity-50"
                     >
                       <Upload className="h-4 w-4" />
-                      {importing ? importProgress || 'Parsing PDF pages...' : t.import_btn}
+                      {importing
+                        ? importProgress || 'Parsing PDF pages...'
+                        : impFiles.length > 1
+                        ? `Import All ${impFiles.length} PDFs`
+                        : t.import_btn}
                     </button>
                   </div>
                 </form>
@@ -1809,19 +1926,64 @@ export default function App() {
                       </span>
                     </div>
 
+                    {importSummary.files && importSummary.files.length > 1 && (
+                      <div className="mt-4 overflow-x-auto rounded-md border border-slate-200">
+                        <table className="w-full border-collapse text-xs">
+                          <thead>
+                            <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                              <th className="px-3 py-2 text-start font-semibold">File</th>
+                              <th className="px-3 py-2 text-start font-semibold">Village</th>
+                              <th className="px-3 py-2 text-end font-semibold">Pages</th>
+                              <th className="px-3 py-2 text-end font-semibold">Added</th>
+                              <th className="px-3 py-2 text-end font-semibold">Duplicates</th>
+                              <th className="px-3 py-2 text-end font-semibold">Errors</th>
+                              <th className="px-3 py-2 text-start font-semibold">Result</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {importSummary.files.map((item, idx) => (
+                              <tr key={`${item.filename}-${idx}`}>
+                                <td className="px-3 py-2 font-medium whitespace-nowrap">
+                                  {item.filename}
+                                </td>
+                                <td className="px-3 py-2 whitespace-nowrap">{item.village}</td>
+                                <td className="font-mono-num px-3 py-2 text-end">{item.pages}</td>
+                                <td className="font-mono-num px-3 py-2 text-end text-emerald-700">
+                                  {item.added}
+                                </td>
+                                <td className="font-mono-num px-3 py-2 text-end">
+                                  {item.duplicates}
+                                </td>
+                                <td className="font-mono-num px-3 py-2 text-end text-red-700">
+                                  {item.errors}
+                                </td>
+                                <td className="px-3 py-2 text-slate-600">
+                                  {item.status === 'ok' ? (
+                                    <span className="font-medium text-emerald-700">Completed</span>
+                                  ) : (
+                                    <span className="text-red-700">{item.message || 'Failed'}</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
                     {importSummary.failed_pages.length > 0 && (
                       <div className="mt-4 space-y-3">
                         <h3 className="text-xs font-semibold text-slate-900">
                           Failed Pages (Fix & Save Manually)
                         </h3>
-                        {importSummary.failed_pages.map((fp) => (
+                        {importSummary.failed_pages.map((fp, idx) => (
                           <div
-                            key={fp.page}
+                            key={`${fp.filename || 'pdf'}-${fp.page}-${idx}`}
                             className="rounded-md border border-slate-200 bg-slate-50 p-3 text-xs"
                           >
                             <div className="mb-1.5 flex items-center justify-between">
                               <span className="font-semibold text-red-700">
-                                Page {fp.page}: {fp.error}
+                                {fp.filename ? `${fp.filename} · ` : ''}Page {fp.page}: {fp.error}
                               </span>
                               <button
                                 type="button"
@@ -1829,7 +1991,7 @@ export default function App() {
                                   setBillModalInitial({
                                     district: impDistrict,
                                     tehsil: impTehsil,
-                                    village: impVillage,
+                                    village: fp.village || impVillage,
                                     season: 'Kharif',
                                     payment_status: 'Unverified',
                                     verification_note: `Fixed from PDF page ${fp.page}`,

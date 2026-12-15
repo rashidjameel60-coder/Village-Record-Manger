@@ -314,7 +314,7 @@ export async function addLocationCloud(
 export async function fetchAllBillsCloud(): Promise<Bill[]> {
   let snap;
   try {
-    snap = await getDocs(query(collection(db, 'bills'), limit(2000)));
+    snap = await getDocs(query(collection(db, 'bills'), limit(10000)));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'bills');
   }
@@ -778,6 +778,7 @@ export async function importPdfClientSide(params: {
   onProgress?: (msg: string) => void;
 }): Promise<{
   filename: string;
+  village: string;
   pages: number;
   added: number;
   duplicates: number;
@@ -869,6 +870,7 @@ export async function importPdfClientSide(params: {
         continue;
       }
       seenInFile.add(psid);
+      existingPsids.add(psid);
 
       toWrite.push({
         psid,
@@ -962,6 +964,7 @@ export async function importPdfClientSide(params: {
 
   return {
     filename: safeName,
+    village,
     pages,
     added,
     duplicates,
