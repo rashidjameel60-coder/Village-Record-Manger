@@ -1,0 +1,6 @@
+{
+  "name": "Village Record Manager",
+  "description": "Punjab e-Abiana billing, coordinate-aware PDF parser, PSID payment verification, FORM-2 portal reconciliation, and bilingual village ledger system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
