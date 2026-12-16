@@ -1,7 +1,11 @@
-import type { Bill, OfflineOp } from '../types';
+import type { Bill, ImportLog, LocationItem, OfflineOp, User } from '../types';
 
 const DB_NAME = 'vrm_offline_db';
-const DB_VER = 2;
+const DB_VER = 3;
+
+export interface LocalUserRecord extends User {
+  passwordHash: string;
+}
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -20,9 +24,29 @@ function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('pdfBlobs')) {
         db.createObjectStore('pdfBlobs', { keyPath: 'key' });
       }
+      if (!db.objectStoreNames.contains('locations')) {
+        db.createObjectStore('locations', { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains('imports')) {
+        db.createObjectStore('imports', { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains('users')) {
+        db.createObjectStore('users', { keyPath: 'uid' });
+      }
+      if (!db.objectStoreNames.contains('settings')) {
+        db.createObjectStore('settings', { keyPath: 'key' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
+  });
+}
+
+function waitTx(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+    tx.onabort = () => resolve();
   });
 }
 
@@ -34,17 +58,45 @@ export const OfflineStore = {
       const store = tx.objectStore('bills');
       store.clear();
       for (const item of items) {
-        // Strip Firestore Timestamp objects so IndexedDB structured clone succeeds
         const clone: Bill = { ...item, _importedAtRaw: undefined };
         store.put(clone);
       }
-      return await new Promise((resolve) => {
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
-      });
+      await waitTx(tx);
     } catch {
       // ignore IndexedDB quota/storage errors
+    }
+  },
+
+  async putBillsBatch(items: Bill[]): Promise<void> {
+    if (items.length === 0) return;
+    try {
+      const db = await openDB();
+      const tx = db.transaction('bills', 'readwrite');
+      const store = tx.objectStore('bills');
+      for (const item of items) {
+        const clone: Bill = { ...item, _importedAtRaw: undefined };
+        store.put(clone);
+      }
+      await waitTx(tx);
+    } catch (err) {
+      throw new Error(
+        err instanceof Error ? err.message : 'Failed to save bills in local browser storage'
+      );
+    }
+  },
+
+  async deleteBillsBatch(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    try {
+      const db = await openDB();
+      const tx = db.transaction('bills', 'readwrite');
+      const store = tx.objectStore('bills');
+      for (const id of ids) {
+        store.delete(id);
+      }
+      await waitTx(tx);
+    } catch {
+      // ignore
     }
   },
 
@@ -61,16 +113,125 @@ export const OfflineStore = {
     }
   },
 
+  async getAllLocations(): Promise<LocationItem[]> {
+    try {
+      const db = await openDB();
+      return await new Promise((resolve) => {
+        const req = db.transaction('locations', 'readonly').objectStore('locations').getAll();
+        req.onsuccess = () => resolve((req.result as LocationItem[]) || []);
+        req.onerror = () => resolve([]);
+      });
+    } catch {
+      return [];
+    }
+  },
+
+  async putLocationsBatch(items: LocationItem[]): Promise<void> {
+    if (items.length === 0) return;
+    try {
+      const db = await openDB();
+      const tx = db.transaction('locations', 'readwrite');
+      const store = tx.objectStore('locations');
+      for (const item of items) {
+        store.put(item);
+      }
+      await waitTx(tx);
+    } catch {
+      // ignore
+    }
+  },
+
+  async getAllImports(): Promise<ImportLog[]> {
+    try {
+      const db = await openDB();
+      return await new Promise((resolve) => {
+        const req = db.transaction('imports', 'readonly').objectStore('imports').getAll();
+        req.onsuccess = () => resolve((req.result as ImportLog[]) || []);
+        req.onerror = () => resolve([]);
+      });
+    } catch {
+      return [];
+    }
+  },
+
+  async getImportById(id: string): Promise<ImportLog | null> {
+    try {
+      const db = await openDB();
+      return await new Promise((resolve) => {
+        const req = db.transaction('imports', 'readonly').objectStore('imports').get(id);
+        req.onsuccess = () => resolve((req.result as ImportLog) || null);
+        req.onerror = () => resolve(null);
+      });
+    } catch {
+      return null;
+    }
+  },
+
+  async putImportLog(log: ImportLog): Promise<void> {
+    try {
+      const db = await openDB();
+      const tx = db.transaction('imports', 'readwrite');
+      tx.objectStore('imports').put(log);
+      await waitTx(tx);
+    } catch {
+      // ignore
+    }
+  },
+
+  async getAllUsers(): Promise<LocalUserRecord[]> {
+    try {
+      const db = await openDB();
+      return await new Promise((resolve) => {
+        const req = db.transaction('users', 'readonly').objectStore('users').getAll();
+        req.onsuccess = () => resolve((req.result as LocalUserRecord[]) || []);
+        req.onerror = () => resolve([]);
+      });
+    } catch {
+      return [];
+    }
+  },
+
+  async getUserByUid(uid: string): Promise<LocalUserRecord | null> {
+    try {
+      const db = await openDB();
+      return await new Promise((resolve) => {
+        const req = db.transaction('users', 'readonly').objectStore('users').get(uid);
+        req.onsuccess = () => resolve((req.result as LocalUserRecord) || null);
+        req.onerror = () => resolve(null);
+      });
+    } catch {
+      return null;
+    }
+  },
+
+  async putUser(user: LocalUserRecord): Promise<void> {
+    try {
+      const db = await openDB();
+      const tx = db.transaction('users', 'readwrite');
+      tx.objectStore('users').put(user);
+      await waitTx(tx);
+    } catch {
+      // ignore
+    }
+  },
+
+  async deleteUser(uid: string): Promise<void> {
+    try {
+      const db = await openDB();
+      const tx = db.transaction('users', 'readwrite');
+      tx.objectStore('users').delete(uid);
+      await waitTx(tx);
+    } catch {
+      // ignore
+    }
+  },
+
   async setMeta<T>(key: string, value: T): Promise<void> {
     try {
       const db = await openDB();
       const tx = db.transaction('meta', 'readwrite');
       tx.objectStore('meta').put({ key, value });
-      await new Promise<void>((resolve) => {
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
-      });
+      await waitTx(tx);
     } catch {
       // ignore
     }
@@ -112,23 +273,27 @@ export const OfflineStore = {
   },
 
   async getQueue(): Promise<OfflineOp[]> {
-    const db = await openDB();
-    return new Promise((resolve) => {
-      const req = db.transaction('queue', 'readonly').objectStore('queue').getAll();
-      req.onsuccess = () => resolve((req.result as OfflineOp[]) || []);
-      req.onerror = () => resolve([]);
-    });
+    try {
+      const db = await openDB();
+      return await new Promise((resolve) => {
+        const req = db.transaction('queue', 'readonly').objectStore('queue').getAll();
+        req.onsuccess = () => resolve((req.result as OfflineOp[]) || []);
+        req.onerror = () => resolve([]);
+      });
+    } catch {
+      return [];
+    }
   },
 
   async clearQueue(): Promise<void> {
-    const db = await openDB();
-    const tx = db.transaction('queue', 'readwrite');
-    tx.objectStore('queue').clear();
-    return new Promise((resolve) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    });
+    try {
+      const db = await openDB();
+      const tx = db.transaction('queue', 'readwrite');
+      tx.objectStore('queue').clear();
+      await waitTx(tx);
+    } catch {
+      // ignore
+    }
   },
 
   async putPdfBlob(key: string, buffer: ArrayBuffer): Promise<void> {
@@ -136,25 +301,25 @@ export const OfflineStore = {
       const db = await openDB();
       const tx = db.transaction('pdfBlobs', 'readwrite');
       tx.objectStore('pdfBlobs').put({ key, buffer, savedAt: Date.now() });
-      await new Promise<void>((resolve) => {
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
-      });
+      await waitTx(tx);
     } catch {
       // ignore IndexedDB storage quota errors when caching large PDF batches
     }
   },
 
   async getPdfBlob(key: string): Promise<ArrayBuffer | null> {
-    const db = await openDB();
-    return new Promise((resolve) => {
-      const req = db.transaction('pdfBlobs', 'readonly').objectStore('pdfBlobs').get(key);
-      req.onsuccess = () => {
-        const res = req.result as { buffer?: ArrayBuffer } | undefined;
-        resolve(res?.buffer ?? null);
-      };
-      req.onerror = () => resolve(null);
-    });
+    try {
+      const db = await openDB();
+      return await new Promise((resolve) => {
+        const req = db.transaction('pdfBlobs', 'readonly').objectStore('pdfBlobs').get(key);
+        req.onsuccess = () => {
+          const res = req.result as { buffer?: ArrayBuffer } | undefined;
+          resolve(res?.buffer ?? null);
+        };
+        req.onerror = () => resolve(null);
+      });
+    } catch {
+      return null;
+    }
   },
 };

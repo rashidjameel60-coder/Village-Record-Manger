@@ -1,13 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  onAuthStateChanged,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-} from 'firebase/auth';
-import {
   AlertCircle,
   BarChart3,
   CheckCircle2,
@@ -22,9 +14,10 @@ import {
   FileUp,
   Filter,
   Globe,
+  HardDrive,
   LayoutDashboard,
+  Lock,
   LogOut,
-  Mail,
   Menu,
   Plus,
   Printer,
@@ -40,45 +33,36 @@ import {
 import { I18N, type LangCode } from './lib/i18n';
 import { OfflineStore } from './lib/offline';
 import { inspectPdfMetadata, type PdfInspectResult } from './lib/pdfInspect';
-import { auth, googleProvider, testConnection } from './lib/firebase';
 import { extractSinglePageFromBuffer } from './lib/pdfClientParser';
 import { buildExcelBlob, buildPdfBlob, parsePortalTable } from './lib/excelClient';
 import {
-  addLocationCloud,
-  buildLocalJsonBackupBlob,
-  bulkDeleteBillsCloud,
-  checkPaymentsBatchCloud,
-  CloudQuotaError,
+  addLocationLocal,
+  bootstrapLocalSession,
+  bulkDeleteBillsLocal,
+  checkPaymentsBatchLocal,
   computeFacets,
   computeReportsFromBills,
-  createOrUpdateBillCloud,
-  createUserAdminCloud,
-  deleteUserAdminCloud,
-  ensureUserProfile,
-  exportJsonBackupCloud,
-  fetchAllBillsCloud,
-  fetchAppSettingsCloud,
-  fetchCloudBillCount,
-  fetchImportsCloud,
-  fetchLocationsFromCloud,
-  fetchRecentBillsCloud,
-  fetchUpdatedBillsCloud,
-  fetchUsersAdminCloud,
-  fetchVillageBillsCloud,
+  createOrUpdateBillLocal,
+  createUserLocal,
+  deleteUserLocal,
+  exportJsonBackupLocal,
+  fetchAllBillsLocal,
+  fetchAppSettingsLocal,
+  fetchImportsLocal,
+  fetchLocationsLocal,
+  fetchUsersLocal,
   filterBillsLocal,
-  FIRESTORE_QUOTA_UPGRADE_URL,
-  importPdfClientSide,
-  isQuotaExceededError,
-  mapFirebaseAuthError,
-  reconcilePortalTableCloud,
-  restoreJsonBackupCloud,
-  saveAppSettingsCloud,
-  seedDefaultLocationsIfEmpty,
+  importPdfLocal,
+  quickEnterAdminLocal,
+  reconcilePortalTableLocal,
+  restoreJsonBackupLocal,
+  saveAppSettingsLocal,
+  signInLocal,
+  signOutLocal,
   sortBillsList,
-  syncOfflineOpsCloud,
-  updatePaymentManualCloud,
-  updateUserAdminCloud,
-} from './lib/firestoreService';
+  updatePaymentManualLocal,
+  updateUserLocal,
+} from './lib/localDbService';
 import type {
   Bill,
   BillsFacets,
@@ -179,24 +163,19 @@ export default function App() {
   });
   const t = I18N[lang];
 
-  // Firebase Auth state
+  // Local session state
   const [user, setUser] = useState<User | null>(null);
-  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
+  const [canQuickAdmin, setCanQuickAdmin] = useState(true);
   const [authLoading, setAuthLoading] = useState(true);
   const [loginError, setLoginError] = useState('');
-  const [loginNotice, setLoginNotice] = useState('');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
-  // Navigation & network
+  // Navigation
   const [activeTab, setActiveTab] = useState<TabKey>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [isOnline, setIsOnline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? navigator.onLine : true
-  );
-  const [queueCount, setQueueCount] = useState(0);
 
   // Toast & confirmation modal
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -210,7 +189,7 @@ export default function App() {
     }, 5000);
   }, []);
 
-  // Core data state
+  // Core local data state
   const [locations, setLocations] = useState<LocationsResponse>({
     districts: {},
     locations: [],
@@ -218,11 +197,6 @@ export default function App() {
   });
   const [allBills, setAllBills] = useState<Bill[]>([]);
   const [billsLoading, setBillsLoading] = useState(false);
-  const [cloudBillTotal, setCloudBillTotal] = useState<number | null>(null);
-  const [partialCacheMode, setPartialCacheMode] = useState(false);
-  const [cloudQuotaBanner, setCloudQuotaBanner] = useState('');
-  const [cloudVillagePick, setCloudVillagePick] = useState('');
-  const [loadingVillage, setLoadingVillage] = useState(false);
   const [recordsDisplayLimit, setRecordsDisplayLimit] = useState(250);
   const [payDisplayLimit, setPayDisplayLimit] = useState(250);
   const [importHistory, setImportHistory] = useState<ImportLog[]>([]);
@@ -247,9 +221,9 @@ export default function App() {
   const [pdfModalPsid, setPdfModalPsid] = useState('');
   const [manualPayBill, setManualPayBill] = useState<Bill | null>(null);
 
-  // PDF Import state (supports single or multi-PDF batch upload)
-  const [impDistrict, setImpDistrict] = useState('');
-  const [impTehsil, setImpTehsil] = useState('');
+  // PDF Import state
+  const [impDistrict, setImpDistrict] = useState('Sahiwal');
+  const [impTehsil, setImpTehsil] = useState('Sahiwal');
   const [impVillage, setImpVillage] = useState('');
   const [impReimport, setImpReimport] = useState(false);
   const [impFiles, setImpFiles] = useState<File[]>([]);
@@ -264,7 +238,6 @@ export default function App() {
     skipped: number;
     errors: number;
   } | null>(null);
-  const [importQuotaNotice, setImportQuotaNotice] = useState('');
   const [importSummary, setImportSummary] = useState<{
     filename: string;
     pages: number;
@@ -315,87 +288,35 @@ export default function App() {
   const [showNewUserPassword, setShowNewUserPassword] = useState(false);
   const [creatingUser, setCreatingUser] = useState(false);
   const [createUserNotice, setCreateUserNotice] = useState('');
+  const [adminLockPassword, setAdminLockPassword] = useState('');
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restoring, setRestoring] = useState(false);
 
-  const langRef = useRef<LangCode>(lang);
   // Sync language direction
   useEffect(() => {
-    langRef.current = lang;
     document.body.dir = lang === 'ur' ? 'rtl' : 'ltr';
     document.documentElement.lang = lang;
     localStorage.setItem('vrm_lang', lang);
   }, [lang]);
 
-  const refreshQueueCount = useCallback(async () => {
-    const q = await OfflineStore.getQueue();
-    setQueueCount(q.length);
-  }, []);
-
-  // Firebase connection test + Auth state listener
+  // Bootstrap local offline session
   useEffect(() => {
-    testConnection();
-    refreshQueueCount();
-
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (!fbUser) {
-        setUser(null);
-        setUnverifiedEmail(null);
-        setAuthLoading(false);
-        return;
-      }
-      if (!fbUser.emailVerified) {
-        setUser(null);
-        setUnverifiedEmail(fbUser.email || 'user');
-        setAuthLoading(false);
-        return;
-      }
-      setUnverifiedEmail(null);
-      try {
-        const profile = await ensureUserProfile(fbUser);
-        setUser(profile);
-        setCloudQuotaBanner('');
-        await OfflineStore.setMeta('user', profile);
-      } catch (err) {
-        const cached = await OfflineStore.getMeta<User>('user');
-        const quotaHit = isQuotaExceededError(err);
-        if ((!navigator.onLine || quotaHit) && cached && cached.uid === fbUser.uid) {
-          setUser(cached);
-          if (quotaHit) {
-            setCloudQuotaBanner(
-              langRef.current === 'ur'
-                ? 'آج کے لیے کلاؤڈ کی مفت یومیہ حد پوری ہو چکی ہے — آپ کے براؤزر میں محفوظ تمام ریکارڈز دستیاب ہیں۔ کلاؤڈ سنک روزانہ دوپہر 1:00 بجے خودکار بحال ہو جائے گا۔'
-                : 'Firestore daily free quota reached for today — working from your saved browser cache. Cloud sync resets daily at 1:00 PM PKT.'
-            );
-          }
-        } else if (quotaHit) {
-          setLoginError(
-            langRef.current === 'ur'
-              ? 'آج کے لیے کلاؤڈ ڈیٹابیس کی مفت یومیہ حد (50,000 reads) پوری ہو چکی ہے، اس لیے نئے براؤزر میں سائن ان عارضی طور پر رکا ہوا ہے۔ یہ حد روزانہ پاکستانی وقت کے مطابق دوپہر 1:00 بجے خودکار ری سیٹ ہو جاتی ہے۔ اگر آپ پہلے Chrome میں سائن ان تھے تو وہاں محفوظ ریکارڈ دیکھا جا سکتا ہے۔'
-              : 'Firestore daily free read limit (50,000 reads/day) is currently reached for today. Quota resets daily at 1:00 PM PKT (midnight US Pacific). Try again after reset, or open the browser where you previously signed in to view cached records.'
-          );
-          setUser(null);
-        } else {
-          setLoginError(err instanceof Error ? err.message : 'Profile load failed');
-          setUser(null);
-        }
-      } finally {
-        setAuthLoading(false);
-      }
-    });
-
-    return () => unsub();
-  }, [refreshQueueCount]);
-
-  // Network listeners
-  useEffect(() => {
-    const onOnline = () => setIsOnline(true);
-    const onOffline = () => setIsOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
+    let mounted = true;
+    bootstrapLocalSession()
+      .then((res) => {
+        if (!mounted) return;
+        setUser(res.user);
+        setCanQuickAdmin(res.canQuickEnterAdmin);
+      })
+      .catch((err) => {
+        if (!mounted) return;
+        setLoginError(err instanceof Error ? err.message : 'Local database init failed');
+      })
+      .finally(() => {
+        if (mounted) setAuthLoading(false);
+      });
     return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
+      mounted = false;
     };
   }, []);
 
@@ -404,212 +325,60 @@ export default function App() {
   );
   const canEdit = Boolean(user && user.isActive && (user.role === 'admin' || user.role === 'operator'));
 
-  const loadLocations = useCallback(
-    async (billsSource: Bill[]) => {
-      try {
-        if (navigator.onLine && isAuthorized && user) {
-          if (user.role === 'admin' || user.role === 'operator') {
-            await seedDefaultLocationsIfEmpty(user.uid, true);
-          }
-          const res = await fetchLocationsFromCloud(billsSource);
-          setLocations(res);
-          await OfflineStore.setMeta('locations', res);
-          const distKeys = Object.keys(res.districts);
-          if (distKeys.length > 0) {
-            setImpDistrict((prev) => {
-              const nextDist = prev || distKeys[0];
-              const ts = res.districts[nextDist] || [];
-              setImpTehsil((prevT) => prevT || ts[0] || '');
-              return nextDist;
-            });
-          }
-          return;
-        }
-      } catch {
-        // fallback to cache
-      }
-      const cached = await OfflineStore.getMeta<LocationsResponse>('locations');
-      if (cached) setLocations(cached);
-    },
-    [isAuthorized, user]
-  );
+  const loadLocations = useCallback(async (billsSource: Bill[]) => {
+    const res = await fetchLocationsLocal(billsSource);
+    setLocations(res);
+    const distKeys = Object.keys(res.districts);
+    if (distKeys.length > 0) {
+      setImpDistrict((prev) => {
+        const nextDist = prev && res.districts[prev] ? prev : distKeys[0];
+        const ts = res.districts[nextDist] || [];
+        setImpTehsil((prevT) => (prevT && ts.includes(prevT) ? prevT : ts[0] || ''));
+        return nextDist;
+      });
+    }
+  }, []);
 
-  const loadBills = useCallback(
-    async (forceFull = false) => {
-      if (!isAuthorized) return;
-      setBillsLoading(true);
-      try {
-        const cached = await OfflineStore.getAllBills();
-        if (cached.length > 0) {
-          setAllBills(sortBillsList(cached));
-        }
-
-        if (!navigator.onLine) return;
-
-        const lastSyncMs = await OfflineStore.getMeta<number>('lastBillsSyncMs');
-        const wasPartial = Boolean(await OfflineStore.getMeta<boolean>('partialCacheMode'));
-        setPartialCacheMode(wasPartial);
-
-        if (!forceFull && cached.length > 0 && typeof lastSyncMs === 'number' && lastSyncMs > 0) {
-          const [updated, count] = await Promise.all([
-            fetchUpdatedBillsCloud(lastSyncMs),
-            fetchCloudBillCount().catch(() => null),
-          ]);
-          if (count !== null) setCloudBillTotal(count);
-          if (updated.length > 0) {
-            const mergedMap = new Map<string, Bill>();
-            for (const b of cached) mergedMap.set(b.id, b);
-            for (const b of updated) mergedMap.set(b.id, b);
-            const merged = sortBillsList(Array.from(mergedMap.values()));
-            setAllBills(merged);
-            await OfflineStore.putAllBills(merged);
-            await loadLocations(merged);
-          } else {
-            await loadLocations(cached);
-          }
-          setCloudQuotaBanner('');
-          await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
-          return;
-        }
-
-        if (!forceFull && cached.length === 0) {
-          const count = await fetchCloudBillCount().catch(() => null);
-          if (count !== null) setCloudBillTotal(count);
-          if (count !== null && count > 8000) {
-            const recent = await fetchRecentBillsCloud(1500);
-            setAllBills(recent);
-            setPartialCacheMode(true);
-            await OfflineStore.putAllBills(recent);
-            await OfflineStore.setMeta('partialCacheMode', true);
-            await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
-            await loadLocations(recent);
-            setCloudQuotaBanner('');
-            return;
-          }
-        }
-
-        const rows = await fetchAllBillsCloud();
-        setAllBills(rows);
-        setPartialCacheMode(false);
-        setCloudBillTotal(rows.length);
-        setCloudQuotaBanner('');
-        await OfflineStore.putAllBills(rows);
-        await OfflineStore.setMeta('partialCacheMode', false);
-        await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
-        await loadLocations(rows);
-      } catch (err) {
-        if (err instanceof CloudQuotaError || isQuotaExceededError(err)) {
-          const msg =
-            langRef.current === 'ur'
-              ? 'کلاؤڈ کی یومیہ ریڈ حد (50,000 reads/day) پوری ہو چکی ہے — فی الحال براؤزر میں محفوظ ریکارڈز دکھائے جا رہے ہیں۔'
-              : 'Firestore daily read quota reached (50,000/day). Showing locally cached records until daily reset (1:00 PM PKT).';
-          setCloudQuotaBanner(msg);
-          pushToast('info', msg);
-        } else {
-          pushToast('error', err instanceof Error ? err.message : 'Failed to load bills');
-        }
-      } finally {
-        setBillsLoading(false);
-      }
-    },
-    [isAuthorized, loadLocations, pushToast]
-  );
-
-  const handleLoadVillageFromCloud = useCallback(
-    async (villageName: string) => {
-      const target = villageName.trim();
-      if (!target) {
-        pushToast('error', 'Select or enter a village name first.');
-        return;
-      }
-      if (!navigator.onLine) {
-        pushToast('error', 'Internet connection required to fetch from cloud.');
-        return;
-      }
-      setLoadingVillage(true);
-      try {
-        const villageBills = await fetchVillageBillsCloud(target);
-        const mergedMap = new Map<string, Bill>();
-        for (const b of allBills) mergedMap.set(b.id, b);
-        for (const b of villageBills) mergedMap.set(b.id, b);
-        const merged = sortBillsList(Array.from(mergedMap.values()));
-        setAllBills(merged);
-        await OfflineStore.putAllBills(merged);
-        setFVillages([target]);
-        setRecordsDisplayLimit(250);
-        pushToast('success', `Loaded ${villageBills.length} record(s) for ${target}.`);
-      } catch (err) {
-        if (err instanceof CloudQuotaError || isQuotaExceededError(err)) {
-          pushToast('error', 'Firestore daily read quota reached. Try after 1:00 PM PKT.');
-        } else {
-          pushToast('error', err instanceof Error ? err.message : 'Could not load village');
-        }
-      } finally {
-        setLoadingVillage(false);
-      }
-    },
-    [allBills, pushToast]
-  );
+  const loadBills = useCallback(async () => {
+    if (!isAuthorized) return;
+    setBillsLoading(true);
+    try {
+      const rows = await fetchAllBillsLocal();
+      setAllBills(rows);
+      await loadLocations(rows);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to load local records');
+    } finally {
+      setBillsLoading(false);
+    }
+  }, [isAuthorized, loadLocations, pushToast]);
 
   const loadImportHistory = useCallback(async () => {
-    if (!navigator.onLine || !isAuthorized) return;
-    try {
-      const items = await fetchImportsCloud();
-      setImportHistory(items);
-    } catch {
-      // ignore
-    }
+    if (!isAuthorized) return;
+    const items = await fetchImportsLocal();
+    setImportHistory(items);
   }, [isAuthorized]);
 
   const loadAdmin = useCallback(async () => {
-    if (!navigator.onLine || user?.role !== 'admin') return;
-    try {
-      const [users, settings] = await Promise.all([
-        fetchUsersAdminCloud(),
-        fetchAppSettingsCloud(),
-      ]);
-      setUsersList(users);
-      setCfgUrl(settings.eabiana_api_url);
-      setCfgTimeout(settings.eabiana_api_timeout);
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        pushToast('info', 'Cloud daily quota reached — admin list unavailable until reset.');
-      } else {
-        pushToast('error', err instanceof Error ? err.message : 'Failed to load admin settings');
-      }
-    }
-  }, [pushToast, user?.role]);
+    if (user?.role !== 'admin') return;
+    const [users, settings] = await Promise.all([
+      fetchUsersLocal(),
+      fetchAppSettingsLocal(),
+    ]);
+    setUsersList(users);
+    setCfgUrl(settings.eabiana_api_url);
+    setCfgTimeout(settings.eabiana_api_timeout);
+  }, [user?.role]);
 
-  const syncOfflineQueue = useCallback(async () => {
-    if (!navigator.onLine || !user || !canEdit) return;
-    const ops = await OfflineStore.getQueue();
-    if (ops.length === 0) return;
-    try {
-      const res = await syncOfflineOpsCloud(user.uid, ops);
-      await OfflineStore.clearQueue();
-      await refreshQueueCount();
-      await loadBills();
-      pushToast('success', `Synced ${res.applied} offline change(s) to cloud.`);
-    } catch (err) {
-      pushToast('error', `Sync failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }, [canEdit, loadBills, pushToast, refreshQueueCount, user]);
-
-  // Bootstrap workspace data once authenticated & approved
+  // Bootstrap workspace data once active user is loaded
   useEffect(() => {
     if (!isAuthorized || !user) return;
     loadBills();
+    loadImportHistory();
     if (user.role === 'admin') {
       loadAdmin();
     }
-  }, [isAuthorized, user, loadBills, loadAdmin]);
-
-  // Auto-sync when back online
-  useEffect(() => {
-    if (isOnline && canEdit && queueCount > 0) {
-      syncOfflineQueue();
-    }
-  }, [isOnline, canEdit, queueCount, syncOfflineQueue]);
+  }, [isAuthorized, user, loadBills, loadImportHistory, loadAdmin]);
 
   // Derived filtered bills, facets & live reports
   const facets: BillsFacets = useMemo(() => computeFacets(allBills), [allBills]);
@@ -633,120 +402,40 @@ export default function App() {
 
   const reports: ReportsData = useMemo(() => computeReportsFromBills(allBills), [allBills]);
 
-  // Auth handlers
-  const handleGoogleSignIn = async () => {
-    setLoginError('');
-    setLoginNotice('');
-    setAuthSubmitting(true);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      setLoginError(mapFirebaseAuthError(err));
-    } finally {
-      setAuthSubmitting(false);
-    }
-  };
-
-  const handleEmailSignIn = async (e: React.FormEvent) => {
+  // Auth handlers (100% local)
+  const handleLocalSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
-    setLoginNotice('');
-    const email = loginEmail.trim();
-    if (!email || !loginPassword) {
-      setLoginError('Email and password are required.');
-      return;
-    }
     setAuthSubmitting(true);
     try {
-      await signInWithEmailAndPassword(auth, email, loginPassword);
+      const signed = await signInLocal(loginEmail, loginPassword);
       setLoginPassword('');
+      setUser(signed);
     } catch (err) {
-      setLoginError(mapFirebaseAuthError(err));
+      setLoginError(err instanceof Error ? err.message : 'Sign in failed');
     } finally {
       setAuthSubmitting(false);
     }
   };
 
-  const handleForgotPassword = async () => {
+  const handleQuickEnterAdmin = async () => {
     setLoginError('');
-    setLoginNotice('');
-    const email = loginEmail.trim();
-    if (!email) {
-      setLoginError('Enter your email address first to reset password.');
-      return;
-    }
     setAuthSubmitting(true);
     try {
-      await sendPasswordResetEmail(auth, email);
-      setLoginNotice(`Password reset link sent to ${email}.`);
+      const admin = await quickEnterAdminLocal();
+      setUser(admin);
     } catch (err) {
-      setLoginError(mapFirebaseAuthError(err));
-    } finally {
-      setAuthSubmitting(false);
-    }
-  };
-
-  const handleCheckEmailVerified = async () => {
-    if (!auth.currentUser) return;
-    setLoginError('');
-    setLoginNotice('');
-    setAuthSubmitting(true);
-    try {
-      await auth.currentUser.reload();
-      if (!auth.currentUser.emailVerified) {
-        setLoginError('Email is not verified yet. Please click the verification link in your inbox (check Spam folder too).');
-        return;
-      }
-      await auth.currentUser.getIdToken(true);
-      const profile = await ensureUserProfile(auth.currentUser);
-      setUnverifiedEmail(null);
-      setUser(profile);
-      await OfflineStore.setMeta('user', profile);
-    } catch (err) {
-      setLoginError(err instanceof Error ? err.message : 'Verification check failed');
-    } finally {
-      setAuthSubmitting(false);
-    }
-  };
-
-  const handleResendVerification = async () => {
-    if (!auth.currentUser) return;
-    setLoginError('');
-    setLoginNotice('');
-    setAuthSubmitting(true);
-    try {
-      await sendEmailVerification(auth.currentUser);
-      setLoginNotice(`Verification email resent to ${auth.currentUser.email || unverifiedEmail}.`);
-    } catch (err) {
-      setLoginError(mapFirebaseAuthError(err));
-    } finally {
-      setAuthSubmitting(false);
-    }
-  };
-
-  const handleRefreshApproval = async () => {
-    if (!auth.currentUser) return;
-    setAuthSubmitting(true);
-    try {
-      const profile = await ensureUserProfile(auth.currentUser);
-      setUser(profile);
-      await OfflineStore.setMeta('user', profile);
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Could not refresh status');
+      setLoginError(err instanceof Error ? err.message : 'Could not enter workspace');
     } finally {
       setAuthSubmitting(false);
     }
   };
 
   const handleLogout = async () => {
-    try {
-      await signOut(auth);
-    } catch {
-      // ignore
-    }
-    await OfflineStore.setMeta('user', null);
+    await signOutLocal();
+    const session = await bootstrapLocalSession();
+    setCanQuickAdmin(session.canQuickEnterAdmin);
     setUser(null);
-    setUnverifiedEmail(null);
     setAllBills([]);
     setActiveTab('dashboard');
   };
@@ -759,35 +448,24 @@ export default function App() {
     if (tab === 'admin' && user?.role === 'admin') loadAdmin();
   };
 
-  // Save or create bill
+  // Save or create bill locally
   const handleSaveBill = async (data: Partial<Bill>, id?: string) => {
     if (!user || !canEdit) return;
-    if (navigator.onLine) {
-      try {
-        await createOrUpdateBillCloud(user.uid, data, id);
-        setBillModalOpen(false);
-        await loadBills();
-        pushToast('success', id ? 'Record updated in cloud.' : 'Record added to cloud.');
-        return;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Save failed';
-        pushToast('error', msg);
-        return;
-      }
+    try {
+      const saved = await createOrUpdateBillLocal(user.uid, data, allBills, id);
+      const next = sortBillsList(
+        id ? allBills.map((b) => (b.id === id ? saved : b)) : [...allBills, saved]
+      );
+      setAllBills(next);
+      await loadLocations(next);
+      setBillModalOpen(false);
+      pushToast('success', id ? 'Record updated locally.' : 'Record added locally.');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Save failed');
     }
-    await OfflineStore.enqueueOp({
-      action: id ? 'update' : 'create',
-      id: id ?? null,
-      data,
-    });
-    await refreshQueueCount();
-    setBillModalOpen(false);
-    const cached = await OfflineStore.getAllBills();
-    setAllBills(cached);
-    pushToast('info', 'Saved to offline queue. Will sync when online.');
   };
 
-  // Bulk delete
+  // Bulk delete locally
   const handleDeleteSelected = () => {
     if (selectedBillIds.length === 0) return;
     const deletable =
@@ -805,25 +483,16 @@ export default function App() {
 
     setConfirmState({
       title: 'Delete Selected Records',
-      message: `Are you sure you want to permanently delete ${deletable.length} selected bill record(s)?`,
+      message: `Are you sure you want to permanently delete ${deletable.length} selected bill record(s) from local storage?`,
       confirmLabel: 'Delete Records',
       danger: true,
       onConfirm: async () => {
-        if (navigator.onLine) {
-          await bulkDeleteBillsCloud(deletable);
-          setSelectedBillIds([]);
-          await loadBills();
-          pushToast('success', 'Selected records deleted from cloud.');
-          return;
-        }
-        for (const id of deletable) {
-          await OfflineStore.enqueueOp({ action: 'delete', id });
-        }
+        await bulkDeleteBillsLocal(deletable);
+        const delSet = new Set(deletable);
+        const next = allBills.filter((b) => !delSet.has(b.id));
+        setAllBills(next);
         setSelectedBillIds([]);
-        await refreshQueueCount();
-        const cached = await OfflineStore.getAllBills();
-        setAllBills(cached);
-        pushToast('info', 'Deletions queued for offline sync.');
+        pushToast('success', 'Selected records deleted.');
       },
     });
   };
@@ -838,7 +507,7 @@ export default function App() {
       if (!raw) {
         pushToast(
           'info',
-          'Original PDF file is stored locally on the browser that imported it. Re-import the same PDF with "Retry failed pages" checked on this browser to view pages without duplicating PSIDs.'
+          'Original PDF file is not cached yet for this record. Re-import the same PDF with "Retry failed pages" checked to view pages without duplicating PSIDs.'
         );
         return;
       }
@@ -853,7 +522,7 @@ export default function App() {
     }
   };
 
-  // Inspect Page 1 of selected PDF(s) to auto-fill District, Tehsil, and Village
+  // Inspect Page 1 of selected PDF(s)
   const handleSelectImportPdf = async (fileList: FileList | null) => {
     const files = Array.from(fileList || []);
     setImpFiles(files);
@@ -929,7 +598,7 @@ export default function App() {
     }
   };
 
-  // Client-side single or multi-PDF batch import + upload to Firestore
+  // Offline single or multi-PDF batch import (no quotas, instant IndexedDB saves)
   const handleImportPdf = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !canEdit) return;
@@ -939,8 +608,7 @@ export default function App() {
     }
     stopImportRef.current = false;
     setImporting(true);
-    setImportQuotaNotice('');
-    setImportProgress('Starting import...');
+    setImportProgress('Starting local import...');
     setImportSummary(null);
     setImportLiveStats(
       impFiles.length > 1
@@ -975,7 +643,6 @@ export default function App() {
       let liveAdded = 0;
       let liveSkipped = 0;
       let liveErrors = 0;
-      let hitQuota = false;
       const FILE_CONCURRENCY = isBatch ? 2 : 1;
 
       const worker = async () => {
@@ -986,7 +653,7 @@ export default function App() {
             ? `[${finishedCount + 1}/${impFiles.length}] ${f.name}: `
             : '';
           try {
-            const res = await importPdfClientSide({
+            const res = await importPdfLocal({
               uid: user.uid,
               userName: user.displayName,
               file: f,
@@ -1037,10 +704,6 @@ export default function App() {
               };
             }
           } catch (fileErr) {
-            if (isQuotaExceededError(fileErr)) {
-              hitQuota = true;
-              stopImportRef.current = true;
-            }
             if (!isBatch) {
               throw fileErr;
             }
@@ -1111,16 +774,10 @@ export default function App() {
         for (const b of newlyAddedBills) mergedMap.set(b.id, b);
         const nextAll = sortBillsList(Array.from(mergedMap.values()));
         setAllBills(nextAll);
-        await OfflineStore.putAllBills(nextAll);
-        await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
+        await loadLocations(nextAll);
       }
 
       const stoppedEarly = stopImportRef.current && compactResults.length < impFiles.length;
-      if (hitQuota) {
-        setImportQuotaNotice(
-          'Firestore daily free-tier write quota (40,000 writes/day) has been reached. Records uploaded before this point are safely saved in the cloud. Wait until the daily reset (midnight Pacific / ~1:00 PM PKT) or upgrade your Firebase project to Blaze, then re-select the remaining files (keep "Retry failed pages" unchecked to auto-skip completed PDFs).'
-        );
-      }
 
       setImportSummary({
         filename: isBatch
@@ -1137,16 +794,11 @@ export default function App() {
       });
 
       pushToast(
-        hitQuota || totalErrors > 0 ? 'info' : 'success',
-        `Imported ${totalAdded} bills (${totalSkippedFiles} PDFs already imported & skipped, ${totalErrors} errors).`
+        totalErrors > 0 ? 'info' : 'success',
+        `Saved ${totalAdded.toLocaleString()} bills locally (${totalSkippedFiles} PDFs already imported & skipped, ${totalErrors} errors).`
       );
       await loadImportHistory();
     } catch (err) {
-      if (isQuotaExceededError(err)) {
-        setImportQuotaNotice(
-          'Firestore daily free-tier write quota (40,000 writes/day) has been reached. Wait for the daily reset (~1:00 PM PKT) or upgrade your Firebase project to Blaze.'
-        );
-      }
       pushToast('error', err instanceof Error ? err.message : 'Import failed');
     } finally {
       setImporting(false);
@@ -1158,24 +810,21 @@ export default function App() {
 
   // Payments check
   const handleCheckSelectedPsids = async () => {
-    if (!navigator.onLine) {
-      pushToast('error', 'Internet connection is required to check online PSID status.');
-      return;
-    }
     setCheckingPayments(true);
     try {
       const targetBills =
         selectedPayIds.length > 0
           ? bills.filter((b) => selectedPayIds.includes(b.id))
           : bills;
-      const res = await checkPaymentsBatchCloud({
-        selectedBills: targetBills,
-        isAdmin: user?.role === 'admin',
-      });
+      const res = await checkPaymentsBatchLocal({ selectedBills: targetBills });
       setPayNotice(
         `${res.message} (Checked: ${res.checked}, Paid: ${res.paid}, Unpaid: ${res.unpaid}, Failed: ${res.failed})`
       );
-      await loadBills();
+      if (res.updatedBills.length > 0) {
+        const map = new Map(allBills.map((b) => [b.id, b]));
+        for (const u of res.updatedBills) map.set(u.id, u);
+        setAllBills(sortBillsList(Array.from(map.values())));
+      }
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Payment check failed');
     } finally {
@@ -1190,16 +839,18 @@ export default function App() {
     paymentMethod = ''
   ) => {
     if (!user) return;
+    const target = allBills.find((b) => b.id === id);
+    if (!target) return;
     try {
-      await updatePaymentManualCloud({
-        id,
+      const updated = await updatePaymentManualLocal({
+        bill: target,
         payment_status: status,
         payment_date: paymentDate,
         payment_method: paymentMethod,
         operatorName: user.displayName,
       });
+      setAllBills((prev) => prev.map((b) => (b.id === id ? updated : b)));
       setManualPayBill(null);
-      await loadBills();
       pushToast('success', `Marked record as ${status}.`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Update failed');
@@ -1216,7 +867,7 @@ export default function App() {
     try {
       const ab = await recFile.arrayBuffer();
       const table = await parsePortalTable(ab, recFile.name);
-      const res = await reconcilePortalTableCloud({
+      const res = await reconcilePortalTableLocal({
         allBills,
         isAdmin: user?.role === 'admin',
         district: recDistrict,
@@ -1226,10 +877,12 @@ export default function App() {
         season: recSeason,
         table,
       });
+      const map = new Map(allBills.map((b) => [b.id, b]));
+      for (const u of res.updatedBills) map.set(u.id, u);
+      setAllBills(sortBillsList(Array.from(map.values())));
       const msg = `Portal Rows -> Paid: ${res.excel_paid}, Unpaid: ${res.excel_unpaid} | Local Matched -> Paid: ${res.matched_paid}, Unpaid: ${res.matched_unpaid}, Possible Paid: ${res.possible_paid}`;
       setRecResult(msg);
-      pushToast('success', 'Portal reconciliation completed.');
-      await loadBills();
+      pushToast('success', 'Portal reconciliation completed locally.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Reconciliation failed';
       setRecResult(msg);
@@ -1244,12 +897,12 @@ export default function App() {
     e.preventDefault();
     if (!user) return;
     try {
-      await addLocationCloud(user.uid, locDistrict, locTehsil, locVillage);
+      await addLocationLocal(user.uid, locDistrict, locTehsil, locVillage);
       setLocDistrict('');
       setLocTehsil('');
       setLocVillage('');
       await loadLocations(allBills);
-      pushToast('success', 'Location added.');
+      pushToast('success', 'Location added locally.');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Failed to add location');
     }
@@ -1257,9 +910,8 @@ export default function App() {
 
   const handleSaveApiSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) return;
     try {
-      await saveAppSettingsCloud(user.uid, cfgUrl, cfgTimeout);
+      await saveAppSettingsLocal(cfgUrl, cfgTimeout);
       pushToast('success', 'API settings saved.');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Failed to save API settings');
@@ -1271,7 +923,7 @@ export default function App() {
     updates: { role?: UserRole; isActive?: boolean }
   ) => {
     try {
-      await updateUserAdminCloud(targetUid, updates);
+      await updateUserLocal(targetUid, updates);
       await loadAdmin();
       pushToast('success', 'User permissions updated.');
     } catch (err) {
@@ -1284,7 +936,7 @@ export default function App() {
     setCreateUserNotice('');
     setCreatingUser(true);
     try {
-      const res = await createUserAdminCloud({
+      const created = await createUserLocal({
         displayName: newUserName,
         email: newUserEmail,
         password: newUserPassword,
@@ -1295,9 +947,7 @@ export default function App() {
       setNewUserPassword('');
       setNewUserRole('operator');
       await loadAdmin();
-      const msg = res.verificationSent
-        ? `User "${res.user.displayName}" (${res.user.role}) created. Verification link sent to ${res.user.email}.`
-        : `User "${res.user.displayName}" (${res.user.role}) created.`;
+      const msg = `Local user "${created.displayName}" (${created.role}) created. They can sign in offline right away.`;
       setCreateUserNotice(msg);
       pushToast('success', msg);
     } catch (err) {
@@ -1309,17 +959,35 @@ export default function App() {
     }
   };
 
+  const handleSetAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    try {
+      await updateUserLocal(user.uid, { password: adminLockPassword.trim() });
+      setAdminLockPassword('');
+      setCanQuickAdmin(!adminLockPassword.trim());
+      pushToast(
+        'success',
+        adminLockPassword.trim()
+          ? 'Admin sign-in password set.'
+          : 'Admin password cleared (instant access enabled).'
+      );
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Could not update password');
+    }
+  };
+
   const handleDeleteUser = (target: User) => {
     setConfirmState({
-      title: 'Remove Team Member',
-      message: `Revoke workspace access and remove "${target.displayName}" (${target.email || target.uid}) from the user directory?`,
+      title: 'Remove Local User',
+      message: `Remove "${target.displayName}" (${target.email || target.uid}) from local users?`,
       confirmLabel: 'Remove User',
       danger: true,
       onConfirm: async () => {
         try {
-          await deleteUserAdminCloud(target.uid);
+          await deleteUserLocal(target.uid);
           await loadAdmin();
-          pushToast('success', `Removed ${target.displayName} from workspace.`);
+          pushToast('success', `Removed ${target.displayName}.`);
         } catch (err) {
           pushToast('error', err instanceof Error ? err.message : 'Could not remove user');
         }
@@ -1329,23 +997,12 @@ export default function App() {
 
   const handleDownloadJsonBackup = async () => {
     try {
-      const blob = await exportJsonBackupCloud();
+      const blob = await exportJsonBackupLocal();
       const stamp = new Date().toISOString().slice(0, 10);
-      downloadBlob(blob, `Village_Record_Backup_${stamp}.json`);
-      pushToast('success', 'Cloud backup JSON downloaded.');
+      downloadBlob(blob, `Village_Record_Offline_Backup_${stamp}.json`);
+      pushToast('success', `Downloaded full offline backup (${allBills.length.toLocaleString()} bills).`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Backup export failed');
-    }
-  };
-
-  const handleDownloadLocalCacheBackup = () => {
-    try {
-      const blob = buildLocalJsonBackupBlob(allBills, locations.locations, importHistory);
-      const stamp = new Date().toISOString().slice(0, 10);
-      downloadBlob(blob, `Village_Record_LocalCache_${stamp}.json`);
-      pushToast('success', `Downloaded ${allBills.length.toLocaleString()} cached records (0 cloud reads).`);
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Local backup export failed');
     }
   };
 
@@ -1355,21 +1012,26 @@ export default function App() {
       return;
     }
     setConfirmState({
-      title: 'Restore Cloud Records from JSON',
+      title: 'Restore Records from JSON Backup',
       message:
-        'Import missing PSID records from this backup file into Firestore? Existing PSIDs will be safely skipped without overwriting.',
+        'Import missing PSID records from this .json backup file into your local database? Existing PSIDs will be safely skipped without overwriting.',
       confirmLabel: 'Restore Records',
       danger: true,
       onConfirm: async () => {
         setRestoring(true);
         try {
           const existingPsids = new Set(allBills.map((b) => b.psid));
-          const res = await restoreJsonBackupCloud(user.uid, restoreFile, existingPsids);
+          const res = await restoreJsonBackupLocal(user.uid, restoreFile, existingPsids);
           setRestoreFile(null);
-          await loadBills();
+          if (res.addedBills.length > 0) {
+            const next = sortBillsList([...allBills, ...res.addedBills]);
+            setAllBills(next);
+            await loadLocations(next);
+          }
+          await loadImportHistory();
           pushToast(
             'success',
-            `Restored ${res.restoredBills} records (${res.skippedDuplicates} existing PSIDs skipped).`
+            `Restored ${res.restoredBills.toLocaleString()} records locally (${res.skippedDuplicates.toLocaleString()} existing PSIDs skipped).`
           );
         } finally {
           setRestoring(false);
@@ -1426,6 +1088,7 @@ export default function App() {
     setFOwner('');
     setFFather('');
     setFPsid('');
+    setRecordsDisplayLimit(250);
   };
 
   const navItems: { key: TabKey; label: string; icon: React.ReactNode; adminOnly?: boolean }[] = [
@@ -1473,81 +1136,7 @@ export default function App() {
     );
   }
 
-  // ---------- Email Verification Gate ----------
-  if (!user && unverifiedEmail) {
-    return (
-      <div className="grid min-h-screen place-items-center bg-slate-50 p-4">
-        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-7 shadow-sm">
-          <div className="mb-5 flex items-center justify-between border-b border-slate-100 pb-4">
-            <div className="flex items-center gap-3">
-              <BrandEmblem className="h-9 w-9 shrink-0" />
-              <div>
-                <h1 className="font-display text-base font-bold text-slate-900">{t.app_title}</h1>
-                <p className="text-xs text-slate-500">{unverifiedEmail}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setLang(lang === 'ur' ? 'en' : 'ur')}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              <Globe className="h-3.5 w-3.5" />
-              {lang === 'ur' ? 'English' : 'اردو'}
-            </button>
-          </div>
-
-          <h2 className="font-display text-base font-semibold text-amber-800">
-            {t.verify_email_title}
-          </h2>
-          <p className="mt-2 text-xs leading-relaxed text-slate-600">{t.verify_email_desc}</p>
-
-          {loginError && (
-            <div className="mt-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-              {loginError}
-            </div>
-          )}
-          {loginNotice && (
-            <div className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
-              {loginNotice}
-            </div>
-          )}
-
-          <div className="mt-5 flex flex-col gap-2.5">
-            <button
-              type="button"
-              disabled={authSubmitting}
-              onClick={handleCheckEmailVerified}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534] disabled:opacity-50"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              {t.check_verify_btn}
-            </button>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={authSubmitting}
-                onClick={handleResendVerification}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-              >
-                <Mail className="h-3.5 w-3.5" />
-                {t.resend_verify_btn}
-              </button>
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                {t.logout}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // ---------- Sign-In Gate (Email/Password + Google) ----------
+  // ---------- Offline Sign-In Screen (only shown after Sign Out or when Admin password lock is set) ----------
   if (!user) {
     return (
       <div className="grid min-h-screen place-items-center bg-slate-900 p-4">
@@ -1576,8 +1165,8 @@ export default function App() {
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-600">
               {lang === 'ur'
-                ? 'آپ کا تمام آبیانہ ریکارڈ محفوظ کلاؤڈ ڈیٹابیس میں محفوظ رہے گا۔ ای میل/پاس ورڈ یا Google اکاؤنٹ سے سائن ان کریں۔'
-                : 'Sign in with your assigned email & password or your Google account to access Punjab e-Abiana billing & PSID records.'}
+                ? 'یہ ایپ اب مکمل آف لائن کام کرتی ہے۔ تمام ریکارڈز بغیر کسی حد کے آپ کے براؤزر میں محفوظ رہتے ہیں۔'
+                : 'Runs 100% offline using local browser database with zero daily quota limits.'}
             </p>
           </div>
 
@@ -1586,19 +1175,14 @@ export default function App() {
               {loginError}
             </div>
           )}
-          {loginNotice && (
-            <div className="mb-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
-              {loginNotice}
-            </div>
-          )}
 
-          <form onSubmit={handleEmailSignIn} className="space-y-3">
+          <form onSubmit={handleLocalSignIn} className="space-y-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-700">
                 {t.email_label}
               </label>
               <input
-                type="email"
+                type="text"
                 required
                 value={loginEmail}
                 onChange={(e) => setLoginEmail(e.target.value)}
@@ -1607,19 +1191,9 @@ export default function App() {
               />
             </div>
             <div>
-              <div className="mb-1 flex items-center justify-between">
-                <label className="block text-xs font-medium text-slate-700">
-                  {t.password_label}
-                </label>
-                <button
-                  type="button"
-                  disabled={authSubmitting}
-                  onClick={handleForgotPassword}
-                  className="text-[11px] font-medium text-[#14532D] hover:underline"
-                >
-                  {t.forgot_password}
-                </button>
-              </div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">
+                {t.password_label}
+              </label>
               <div className="relative">
                 <input
                   type={showLoginPassword ? 'text' : 'password'}
@@ -1644,85 +1218,56 @@ export default function App() {
               disabled={authSubmitting}
               className="flex w-full items-center justify-center gap-2 rounded-md bg-[#14532D] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#166534] disabled:opacity-50"
             >
-              <Mail className="h-4 w-4" />
+              <Lock className="h-4 w-4" />
               {authSubmitting ? '...' : t.email_signin_btn}
             </button>
           </form>
 
-          <div className="my-4 flex items-center gap-3 text-xs text-slate-400">
-            <div className="h-px flex-1 bg-slate-200" />
-            <span>{lang === 'ur' ? 'یا' : 'OR'}</span>
-            <div className="h-px flex-1 bg-slate-200" />
-          </div>
+          {canQuickAdmin && (
+            <>
+              <div className="my-4 flex items-center gap-3 text-xs text-slate-400">
+                <div className="h-px flex-1 bg-slate-200" />
+                <span>{lang === 'ur' ? 'یا' : 'OR'}</span>
+                <div className="h-px flex-1 bg-slate-200" />
+              </div>
 
+              <button
+                type="button"
+                disabled={authSubmitting}
+                onClick={handleQuickEnterAdmin}
+                className="flex w-full items-center justify-center gap-2.5 rounded-md border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50"
+              >
+                <ShieldCheck className="h-4 w-4 text-[#14532D]" />
+                {t.google_signin}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ---------- Disabled Account Gate ----------
+  if (!isAuthorized) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-slate-50 p-4">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-7 shadow-sm">
+          <h2 className="font-display text-base font-semibold text-amber-800">{t.pending_title}</h2>
+          <p className="mt-2 text-xs leading-relaxed text-slate-600">{t.pending_desc}</p>
           <button
             type="button"
-            disabled={authSubmitting}
-            onClick={handleGoogleSignIn}
-            className="flex w-full items-center justify-center gap-2.5 rounded-md border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50"
+            onClick={handleLogout}
+            className="mt-5 inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
-            <ShieldCheck className="h-4 w-4 text-[#14532D]" />
-            {authSubmitting ? '...' : t.google_signin}
+            <LogOut className="h-3.5 w-3.5" />
+            {t.logout}
           </button>
         </div>
       </div>
     );
   }
 
-  // ---------- Pending Approval Gate ----------
-  if (!isAuthorized) {
-    return (
-      <div className="grid min-h-screen place-items-center bg-slate-50 p-4">
-        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-7 shadow-sm">
-          <div className="mb-5 flex items-center justify-between border-b border-slate-100 pb-4">
-            <div className="flex items-center gap-3">
-              <BrandEmblem className="h-9 w-9 shrink-0" />
-              <div>
-                <h1 className="font-display text-base font-bold text-slate-900">{t.app_title}</h1>
-                <p className="text-xs text-slate-500">{user.email || user.displayName}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setLang(lang === 'ur' ? 'en' : 'ur')}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              <Globe className="h-3.5 w-3.5" />
-              {lang === 'ur' ? 'English' : 'اردو'}
-            </button>
-          </div>
-
-          <h2 className="font-display text-base font-semibold text-amber-800">{t.pending_title}</h2>
-          <p className="mt-2 text-xs leading-relaxed text-slate-600">{t.pending_desc}</p>
-          <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
-            Status: <strong>{user.role}</strong> · Active: <strong>{user.isActive ? 'Yes' : 'No'}</strong>
-          </div>
-
-          <div className="mt-5 flex items-center gap-3">
-            <button
-              type="button"
-              disabled={authSubmitting}
-              onClick={handleRefreshApproval}
-              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534] disabled:opacity-50"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              {lang === 'ur' ? 'حیثیت چیک کریں' : 'Check Approval'}
-            </button>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              {t.logout}
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // ---------- Main Authenticated Workspace ----------
+  // ---------- Main Authenticated Offline Workspace ----------
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900">
       {sidebarOpen && (
@@ -1802,24 +1347,11 @@ export default function App() {
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-4 text-xs">
-            <span
-              className={`whitespace-nowrap font-medium ${
-                isOnline ? 'text-emerald-700' : 'text-red-700'
-              }`}
-            >
-              {isOnline ? t.online : t.offline}
+          <div className="flex shrink-0 items-center gap-2 text-xs font-medium text-emerald-700">
+            <HardDrive className="h-3.5 w-3.5 shrink-0" />
+            <span className="whitespace-nowrap">
+              {t.online} · {allBills.length.toLocaleString()}
             </span>
-            {queueCount > 0 && (
-              <button
-                type="button"
-                onClick={syncOfflineQueue}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                {t.sync_now} ({queueCount})
-              </button>
-            )}
           </div>
 
           <div className="shrink-0">
@@ -1864,41 +1396,6 @@ export default function App() {
         )}
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6">
-          {cloudQuotaBanner && (
-            <div className="no-print mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-              <span>{cloudQuotaBanner}</span>
-              <button
-                type="button"
-                onClick={() => setCloudQuotaBanner('')}
-                className="font-medium underline"
-              >
-                Dismiss
-              </button>
-            </div>
-          )}
-          {partialCacheMode && cloudBillTotal !== null && allBills.length < cloudBillTotal && (
-            <div className="no-print mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-300 bg-white px-4 py-3 text-xs text-slate-700">
-              <span>
-                <strong className="text-slate-900">Quota-Safe Mode:</strong> Cloud holds{' '}
-                <strong className="font-mono-num">{cloudBillTotal.toLocaleString()}</strong> bills;{' '}
-                <strong className="font-mono-num">{allBills.length.toLocaleString()}</strong> are loaded in this browser to protect the 50,000/day free read limit. Load any village on demand in Records, or sync all when needed.
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmState({
-                    title: 'Sync All Cloud Records?',
-                    message: `This will read all ${cloudBillTotal.toLocaleString()} bills from Firestore (which uses ${cloudBillTotal.toLocaleString()} of your 50,000 daily free reads). Continue?`,
-                    confirmLabel: 'Sync All',
-                    onConfirm: () => loadBills(true),
-                  });
-                }}
-                className="whitespace-nowrap rounded-md border border-slate-300 bg-slate-50 px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100"
-              >
-                Sync All ({cloudBillTotal.toLocaleString()})
-              </button>
-            </div>
-          )}
           {/* ---------------- DASHBOARD ---------------- */}
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
@@ -2163,30 +1660,12 @@ export default function App() {
                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
                   <button
                     type="button"
-                    onClick={() => loadBills(false)}
+                    onClick={loadBills}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#14532D] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#166534]"
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Sync Updates
+                    <Filter className="h-3.5 w-3.5" />
+                    Refresh Local DB
                   </button>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      list="village-datalist"
-                      value={cloudVillagePick}
-                      onChange={(e) => setCloudVillagePick(e.target.value)}
-                      placeholder="Village from cloud..."
-                      className="w-40 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
-                    />
-                    <button
-                      type="button"
-                      disabled={loadingVillage}
-                      onClick={() => handleLoadVillageFromCloud(cloudVillagePick)}
-                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                    >
-                      <Filter className="h-3.5 w-3.5" />
-                      {loadingVillage ? 'Loading...' : 'Load Village'}
-                    </button>
-                  </div>
                   <button
                     type="button"
                     onClick={clearFilters}
@@ -2245,10 +1724,9 @@ export default function App() {
               </div>
 
               <div className="rounded-lg border border-slate-200 bg-white">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3 text-xs text-slate-600">
+                <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3 text-xs text-slate-600">
                   <span className="font-mono-num font-medium">
-                    Showing {Math.min(recordsDisplayLimit, bills.length)} of {bills.length} matched ({allBills.length} cached
-                    {cloudBillTotal !== null ? ` · ${cloudBillTotal.toLocaleString()} in cloud` : ''})
+                    Showing {Math.min(recordsDisplayLimit, bills.length)} of {bills.length.toLocaleString()} matched ({allBills.length.toLocaleString()} total local)
                   </span>
                 </div>
 
@@ -2379,13 +1857,13 @@ export default function App() {
                       </tbody>
                     </table>
                     {bills.length > recordsDisplayLimit && (
-                      <div className="flex items-center justify-center gap-3 border-t border-slate-200 px-4 py-3 text-xs">
+                      <div className="flex items-center justify-center border-t border-slate-200 px-4 py-3 text-xs">
                         <button
                           type="button"
                           onClick={() => setRecordsDisplayLimit((n) => n + 250)}
                           className="rounded-md border border-slate-300 bg-white px-4 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
                         >
-                          Show +250 More ({bills.length - recordsDisplayLimit} remaining)
+                          Show +250 More ({(bills.length - recordsDisplayLimit).toLocaleString()} remaining)
                         </button>
                       </div>
                     )}
@@ -2486,7 +1964,7 @@ export default function App() {
                           <strong className="text-slate-900">
                             {impFiles.length} PDF files selected
                           </strong>{' '}
-                          · District, Tehsil &amp; Village will be auto-detected from Page 1 of each PDF (with form/filename fallback).
+                          · District, Tehsil &amp; Village will be auto-detected from Page 1 of each PDF (already imported files will skip automatically).
                         </span>
                       ) : impDetected ? (
                         <span>
@@ -2551,7 +2029,7 @@ export default function App() {
                       Files: {importLiveStats.done} / {importLiveStats.total}
                     </span>
                     <span className="font-mono-num text-emerald-700">
-                      Added: {importLiveStats.added}
+                      Added: {importLiveStats.added.toLocaleString()}
                     </span>
                     <span className="font-mono-num text-slate-600">
                       Already Imported (Skipped): {importLiveStats.skipped}
@@ -2562,21 +2040,6 @@ export default function App() {
                   </div>
                 )}
 
-                {importQuotaNotice && (
-                  <div className="mt-4 rounded-md border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-900">
-                    <p className="font-semibold">Cloud Daily Write Limit Reached</p>
-                    <p className="mt-1 leading-relaxed">{importQuotaNotice}</p>
-                    <a
-                      href={FIRESTORE_QUOTA_UPGRADE_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-2 inline-block font-semibold underline"
-                    >
-                      Open Firebase Database Plan Settings
-                    </a>
-                  </div>
-                )}
-
                 {importSummary && (
                   <div className="mt-5 border-t border-slate-200 pt-4">
                     <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
@@ -2584,10 +2047,10 @@ export default function App() {
                         {importSummary.filename}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono-num">Pages: {importSummary.pages}</span>
+                      <span className="font-mono-num">Pages: {importSummary.pages.toLocaleString()}</span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono-num text-emerald-700">
-                        Added: {importSummary.added}
+                        Added: {importSummary.added.toLocaleString()}
                       </span>
                       {typeof importSummary.skippedFiles === 'number' &&
                         importSummary.skippedFiles > 0 && (
@@ -2600,7 +2063,7 @@ export default function App() {
                         )}
                       <span aria-hidden="true">·</span>
                       <span className="font-mono-num">
-                        Duplicates Skipped: {importSummary.duplicates}
+                        Duplicates Skipped: {importSummary.duplicates.toLocaleString()}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono-num text-red-700">
@@ -2763,7 +2226,7 @@ export default function App() {
                 </h2>
                 <button
                   type="button"
-                  onClick={() => loadBills(false)}
+                  onClick={loadBills}
                   className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -2911,7 +2374,7 @@ export default function App() {
                   {t.payments_heading}
                 </h2>
                 <p className="mb-4 text-xs leading-relaxed text-slate-600">
-                  Check Payment Status queries your authorized verification API if configured in Admin. When no public API is configured, unverified rows are marked as Verification Failed so no false Paid status is shown—you can verify directly on e-Abiana Portal or upload a FORM-2 Excel/CSV export below.
+                  Upload a FORM-2 Excel/CSV export below to reconcile Paid/Unpaid records completely offline, or mark bills Paid/Unpaid manually.
                 </p>
 
                 <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -2936,7 +2399,7 @@ export default function App() {
                   </a>
                   <button
                     type="button"
-                    onClick={() => loadBills(false)}
+                    onClick={loadBills}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
@@ -3061,7 +2524,7 @@ export default function App() {
                         onClick={() => setPayDisplayLimit((n) => n + 250)}
                         className="rounded-md border border-slate-300 bg-white px-4 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
                       >
-                        Show +250 More ({bills.length - payDisplayLimit} remaining)
+                        Show +250 More ({(bills.length - payDisplayLimit).toLocaleString()} remaining)
                       </button>
                     </div>
                   )}
@@ -3266,7 +2729,7 @@ export default function App() {
                       {t.admin_users}
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-500">
-                      Create staff accounts directly with Email &amp; Password, or approve team members who sign in with Google.
+                      Create local team member accounts with Email/Username &amp; Password — works completely offline with no email verification needed.
                     </p>
                   </div>
                   <button
@@ -3303,29 +2766,29 @@ export default function App() {
                     </div>
                     <div>
                       <label className="mb-1 block text-xs font-medium text-slate-700">
-                        Email
+                        Email or Username
                       </label>
                       <input
                         required
-                        type="email"
+                        type="text"
                         value={newUserEmail}
                         onChange={(e) => setNewUserEmail(e.target.value)}
-                        placeholder="staff@example.com"
+                        placeholder="staff@office or ali"
                         className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
                       />
                     </div>
                     <div>
                       <label className="mb-1 block text-xs font-medium text-slate-700">
-                        Password (min 6)
+                        Password (min 4)
                       </label>
                       <div className="relative">
                         <input
                           required
-                          minLength={6}
+                          minLength={4}
                           type={showNewUserPassword ? 'text' : 'password'}
                           value={newUserPassword}
                           onChange={(e) => setNewUserPassword(e.target.value)}
-                          placeholder="••••••"
+                          placeholder="••••"
                           className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 pe-9 text-sm"
                         />
                         <button
@@ -3374,12 +2837,37 @@ export default function App() {
                   )}
                 </form>
 
+                {/* Optional Admin Password Lock */}
+                <form
+                  onSubmit={handleSetAdminPassword}
+                  className="mb-5 flex flex-wrap items-end gap-3 rounded-md border border-slate-200 bg-white p-3.5 text-xs"
+                >
+                  <div className="min-w-[220px] flex-1">
+                    <label className="mb-1 block font-medium text-slate-700">
+                      Admin Lock Password (optional — leave blank for instant offline open)
+                    </label>
+                    <input
+                      type="password"
+                      value={adminLockPassword}
+                      onChange={(e) => setAdminLockPassword(e.target.value)}
+                      placeholder="New password or leave empty to clear"
+                      className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="whitespace-nowrap rounded-md border border-slate-300 bg-slate-50 px-3.5 py-2 font-medium text-slate-800 hover:bg-slate-100"
+                  >
+                    Update Admin Lock
+                  </button>
+                </form>
+
                 <div className="overflow-x-auto rounded-md border border-slate-200">
                   <table className="w-full border-collapse text-xs">
                     <thead>
                       <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
                         <th className="px-4 py-2.5 text-start font-semibold">Name</th>
-                        <th className="px-4 py-2.5 text-start font-semibold">Email</th>
+                        <th className="px-4 py-2.5 text-start font-semibold">Email / Username</th>
                         <th className="px-4 py-2.5 text-start font-semibold">Role</th>
                         <th className="px-4 py-2.5 text-start font-semibold">Active</th>
                         <th className="px-4 py-2.5 text-start font-semibold">Action</th>
@@ -3404,7 +2892,6 @@ export default function App() {
                                 }
                                 className="rounded border border-slate-300 bg-white px-2 py-1 text-xs disabled:opacity-60"
                               >
-                                <option value="pending">Pending</option>
                                 <option value="viewer">Viewer</option>
                                 <option value="operator">Operator</option>
                                 <option value="admin">Admin</option>
@@ -3447,22 +2934,17 @@ export default function App() {
                 <h2 className="font-display mb-4 text-sm font-semibold text-slate-900">
                   {t.admin_backups}
                 </h2>
+                <p className="mb-3 text-xs text-slate-600">
+                  Export your entire local database as a single .json file to keep on USB or transfer records to another computer.
+                </p>
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={handleDownloadLocalCacheBackup}
+                    onClick={handleDownloadJsonBackup}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534]"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Download Local Cache JSON (0 Cloud Reads)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDownloadJsonBackup}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    Download Full Cloud JSON
+                    Download Full Offline Backup (.json)
                   </button>
                   <input
                     type="file"
