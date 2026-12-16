@@ -10,6 +10,7 @@ import {
   deleteDoc,
   doc,
   documentId,
+  getCountFromServer,
   getDoc,
   getDocs,
   limit,
@@ -184,6 +185,11 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<User> {
   try {
     dirSnap = await getDoc(dirRef);
   } catch (err) {
+    if (isQuotaExceededError(err)) {
+      throw new CloudQuotaError(
+        'Firestore daily read quota reached (50,000 reads/day on free tier). Quota resets daily at 1:00 PM PKT.'
+      );
+    }
     handleFirestoreError(err, OperationType.GET, `userDirectory/${uid}`);
   }
 
@@ -200,6 +206,11 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<User> {
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
+      if (isQuotaExceededError(err)) {
+        throw new CloudQuotaError(
+          'Firestore daily quota reached (free tier). Quota resets daily at 1:00 PM PKT.'
+        );
+      }
       handleFirestoreError(err, OperationType.CREATE, `userDirectory/${uid}`);
     }
 
@@ -211,6 +222,11 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<User> {
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
+        if (isQuotaExceededError(err)) {
+          throw new CloudQuotaError(
+            'Firestore daily quota reached (free tier). Quota resets daily at 1:00 PM PKT.'
+          );
+        }
         handleFirestoreError(err, OperationType.CREATE, `userPrivate/${uid}`);
       }
     }
@@ -284,8 +300,11 @@ export async function seedDefaultLocationsIfEmpty(
 export async function fetchLocationsFromCloud(allBills: Bill[]): Promise<LocationsResponse> {
   let snap;
   try {
-    snap = await getDocs(query(collection(db, 'locations'), limit(500)));
+    snap = await getDocs(query(collection(db, 'locations'), limit(2000)));
   } catch (err) {
+    if (isQuotaExceededError(err)) {
+      throw new CloudQuotaError('Firestore daily read quota reached.');
+    }
     handleFirestoreError(err, OperationType.LIST, 'locations');
   }
 
@@ -458,6 +477,62 @@ export async function fetchUpdatedBillsCloud(sinceMs: number): Promise<Bill[]> {
     if (isQuotaExceededError(err)) {
       throw new CloudQuotaError(
         'Firestore daily read quota reached. Showing locally cached records.'
+      );
+    }
+    handleFirestoreError(err, OperationType.LIST, 'bills');
+  }
+}
+
+export async function fetchCloudBillCount(): Promise<number | null> {
+  try {
+    const snap = await withTimeout(
+      getCountFromServer(collection(db, 'bills')),
+      12000,
+      'Counting cloud records'
+    );
+    return snap.data().count;
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      throw new CloudQuotaError(
+        'Firestore daily read quota reached (50,000 reads/day on free tier).'
+      );
+    }
+    return null;
+  }
+}
+
+export async function fetchRecentBillsCloud(maxDocs = 1500): Promise<Bill[]> {
+  try {
+    const snap = await withTimeout(
+      getDocs(query(collection(db, 'bills'), orderBy('updatedAt', 'desc'), limit(maxDocs))),
+      25000,
+      'Loading recent bills'
+    );
+    return sortBillsList(snap.docs.map((d) => docToBill(d.id, d.data() as Record<string, unknown>)));
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      throw new CloudQuotaError(
+        'Firestore daily read quota reached. Showing locally cached records.'
+      );
+    }
+    handleFirestoreError(err, OperationType.LIST, 'bills');
+  }
+}
+
+export async function fetchVillageBillsCloud(village: string): Promise<Bill[]> {
+  const cleanVillage = clip(village, 120);
+  if (!cleanVillage) return [];
+  try {
+    const snap = await withTimeout(
+      getDocs(query(collection(db, 'bills'), where('village', '==', cleanVillage), limit(5000))),
+      25000,
+      `Loading ${cleanVillage}`
+    );
+    return sortBillsList(snap.docs.map((d) => docToBill(d.id, d.data() as Record<string, unknown>)));
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      throw new CloudQuotaError(
+        'Firestore daily read quota reached. Try again after daily reset (1:00 PM PKT).'
       );
     }
     handleFirestoreError(err, OperationType.LIST, 'bills');
@@ -1722,20 +1797,28 @@ export async function saveAppSettingsCloud(
   }
 }
 
+export function buildLocalJsonBackupBlob(
+  bills: Bill[],
+  locations: LocationItem[],
+  imports: ImportLog[]
+): Blob {
+  const payload = {
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    bills,
+    locations,
+    imports,
+  };
+  return new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+}
+
 export async function exportJsonBackupCloud(): Promise<Blob> {
   const [bills, locs, imports] = await Promise.all([
     fetchAllBillsCloud(),
     fetchLocationsFromCloud([]),
     fetchImportsCloud(),
   ]);
-  const payload = {
-    version: 2,
-    exportedAt: new Date().toISOString(),
-    bills,
-    locations: locs.locations,
-    imports,
-  };
-  return new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  return buildLocalJsonBackupBlob(bills, locs.locations, imports);
 }
 
 export async function restoreJsonBackupCloud(

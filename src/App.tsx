@@ -45,6 +45,7 @@ import { extractSinglePageFromBuffer } from './lib/pdfClientParser';
 import { buildExcelBlob, buildPdfBlob, parsePortalTable } from './lib/excelClient';
 import {
   addLocationCloud,
+  buildLocalJsonBackupBlob,
   bulkDeleteBillsCloud,
   checkPaymentsBatchCloud,
   CloudQuotaError,
@@ -57,10 +58,13 @@ import {
   exportJsonBackupCloud,
   fetchAllBillsCloud,
   fetchAppSettingsCloud,
+  fetchCloudBillCount,
   fetchImportsCloud,
   fetchLocationsFromCloud,
+  fetchRecentBillsCloud,
   fetchUpdatedBillsCloud,
   fetchUsersAdminCloud,
+  fetchVillageBillsCloud,
   filterBillsLocal,
   FIRESTORE_QUOTA_UPGRADE_URL,
   importPdfClientSide,
@@ -214,6 +218,13 @@ export default function App() {
   });
   const [allBills, setAllBills] = useState<Bill[]>([]);
   const [billsLoading, setBillsLoading] = useState(false);
+  const [cloudBillTotal, setCloudBillTotal] = useState<number | null>(null);
+  const [partialCacheMode, setPartialCacheMode] = useState(false);
+  const [cloudQuotaBanner, setCloudQuotaBanner] = useState('');
+  const [cloudVillagePick, setCloudVillagePick] = useState('');
+  const [loadingVillage, setLoadingVillage] = useState(false);
+  const [recordsDisplayLimit, setRecordsDisplayLimit] = useState(250);
+  const [payDisplayLimit, setPayDisplayLimit] = useState(250);
   const [importHistory, setImportHistory] = useState<ImportLog[]>([]);
 
   // Records filters
@@ -307,8 +318,10 @@ export default function App() {
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restoring, setRestoring] = useState(false);
 
+  const langRef = useRef<LangCode>(lang);
   // Sync language direction
   useEffect(() => {
+    langRef.current = lang;
     document.body.dir = lang === 'ur' ? 'rtl' : 'ltr';
     document.documentElement.lang = lang;
     localStorage.setItem('vrm_lang', lang);
@@ -341,11 +354,27 @@ export default function App() {
       try {
         const profile = await ensureUserProfile(fbUser);
         setUser(profile);
+        setCloudQuotaBanner('');
         await OfflineStore.setMeta('user', profile);
       } catch (err) {
-        if (!navigator.onLine) {
-          const cached = await OfflineStore.getMeta<User>('user');
-          if (cached) setUser(cached);
+        const cached = await OfflineStore.getMeta<User>('user');
+        const quotaHit = isQuotaExceededError(err);
+        if ((!navigator.onLine || quotaHit) && cached && cached.uid === fbUser.uid) {
+          setUser(cached);
+          if (quotaHit) {
+            setCloudQuotaBanner(
+              langRef.current === 'ur'
+                ? 'آج کے لیے کلاؤڈ کی مفت یومیہ حد پوری ہو چکی ہے — آپ کے براؤزر میں محفوظ تمام ریکارڈز دستیاب ہیں۔ کلاؤڈ سنک روزانہ دوپہر 1:00 بجے خودکار بحال ہو جائے گا۔'
+                : 'Firestore daily free quota reached for today — working from your saved browser cache. Cloud sync resets daily at 1:00 PM PKT.'
+            );
+          }
+        } else if (quotaHit) {
+          setLoginError(
+            langRef.current === 'ur'
+              ? 'آج کے لیے کلاؤڈ ڈیٹابیس کی مفت یومیہ حد (50,000 reads) پوری ہو چکی ہے، اس لیے نئے براؤزر میں سائن ان عارضی طور پر رکا ہوا ہے۔ یہ حد روزانہ پاکستانی وقت کے مطابق دوپہر 1:00 بجے خودکار ری سیٹ ہو جاتی ہے۔ اگر آپ پہلے Chrome میں سائن ان تھے تو وہاں محفوظ ریکارڈ دیکھا جا سکتا ہے۔'
+              : 'Firestore daily free read limit (50,000 reads/day) is currently reached for today. Quota resets daily at 1:00 PM PKT (midnight US Pacific). Try again after reset, or open the browser where you previously signed in to view cached records.'
+          );
+          setUser(null);
         } else {
           setLoginError(err instanceof Error ? err.message : 'Profile load failed');
           setUser(null);
@@ -418,8 +447,15 @@ export default function App() {
         if (!navigator.onLine) return;
 
         const lastSyncMs = await OfflineStore.getMeta<number>('lastBillsSyncMs');
+        const wasPartial = Boolean(await OfflineStore.getMeta<boolean>('partialCacheMode'));
+        setPartialCacheMode(wasPartial);
+
         if (!forceFull && cached.length > 0 && typeof lastSyncMs === 'number' && lastSyncMs > 0) {
-          const updated = await fetchUpdatedBillsCloud(lastSyncMs);
+          const [updated, count] = await Promise.all([
+            fetchUpdatedBillsCloud(lastSyncMs),
+            fetchCloudBillCount().catch(() => null),
+          ]);
+          if (count !== null) setCloudBillTotal(count);
           if (updated.length > 0) {
             const mergedMap = new Map<string, Bill>();
             for (const b of cached) mergedMap.set(b.id, b);
@@ -431,21 +467,44 @@ export default function App() {
           } else {
             await loadLocations(cached);
           }
+          setCloudQuotaBanner('');
           await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
           return;
         }
 
+        if (!forceFull && cached.length === 0) {
+          const count = await fetchCloudBillCount().catch(() => null);
+          if (count !== null) setCloudBillTotal(count);
+          if (count !== null && count > 8000) {
+            const recent = await fetchRecentBillsCloud(1500);
+            setAllBills(recent);
+            setPartialCacheMode(true);
+            await OfflineStore.putAllBills(recent);
+            await OfflineStore.setMeta('partialCacheMode', true);
+            await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
+            await loadLocations(recent);
+            setCloudQuotaBanner('');
+            return;
+          }
+        }
+
         const rows = await fetchAllBillsCloud();
         setAllBills(rows);
+        setPartialCacheMode(false);
+        setCloudBillTotal(rows.length);
+        setCloudQuotaBanner('');
         await OfflineStore.putAllBills(rows);
+        await OfflineStore.setMeta('partialCacheMode', false);
         await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
         await loadLocations(rows);
       } catch (err) {
         if (err instanceof CloudQuotaError || isQuotaExceededError(err)) {
-          pushToast(
-            'error',
-            'Firestore daily read quota reached. Showing locally cached records until daily reset.'
-          );
+          const msg =
+            langRef.current === 'ur'
+              ? 'کلاؤڈ کی یومیہ ریڈ حد (50,000 reads/day) پوری ہو چکی ہے — فی الحال براؤزر میں محفوظ ریکارڈز دکھائے جا رہے ہیں۔'
+              : 'Firestore daily read quota reached (50,000/day). Showing locally cached records until daily reset (1:00 PM PKT).';
+          setCloudQuotaBanner(msg);
+          pushToast('info', msg);
         } else {
           pushToast('error', err instanceof Error ? err.message : 'Failed to load bills');
         }
@@ -454,6 +513,42 @@ export default function App() {
       }
     },
     [isAuthorized, loadLocations, pushToast]
+  );
+
+  const handleLoadVillageFromCloud = useCallback(
+    async (villageName: string) => {
+      const target = villageName.trim();
+      if (!target) {
+        pushToast('error', 'Select or enter a village name first.');
+        return;
+      }
+      if (!navigator.onLine) {
+        pushToast('error', 'Internet connection required to fetch from cloud.');
+        return;
+      }
+      setLoadingVillage(true);
+      try {
+        const villageBills = await fetchVillageBillsCloud(target);
+        const mergedMap = new Map<string, Bill>();
+        for (const b of allBills) mergedMap.set(b.id, b);
+        for (const b of villageBills) mergedMap.set(b.id, b);
+        const merged = sortBillsList(Array.from(mergedMap.values()));
+        setAllBills(merged);
+        await OfflineStore.putAllBills(merged);
+        setFVillages([target]);
+        setRecordsDisplayLimit(250);
+        pushToast('success', `Loaded ${villageBills.length} record(s) for ${target}.`);
+      } catch (err) {
+        if (err instanceof CloudQuotaError || isQuotaExceededError(err)) {
+          pushToast('error', 'Firestore daily read quota reached. Try after 1:00 PM PKT.');
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Could not load village');
+        }
+      } finally {
+        setLoadingVillage(false);
+      }
+    },
+    [allBills, pushToast]
   );
 
   const loadImportHistory = useCallback(async () => {
@@ -477,7 +572,11 @@ export default function App() {
       setCfgUrl(settings.eabiana_api_url);
       setCfgTimeout(settings.eabiana_api_timeout);
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Failed to load admin settings');
+      if (isQuotaExceededError(err)) {
+        pushToast('info', 'Cloud daily quota reached — admin list unavailable until reset.');
+      } else {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to load admin settings');
+      }
     }
   }, [pushToast, user?.role]);
 
@@ -1239,6 +1338,17 @@ export default function App() {
     }
   };
 
+  const handleDownloadLocalCacheBackup = () => {
+    try {
+      const blob = buildLocalJsonBackupBlob(allBills, locations.locations, importHistory);
+      const stamp = new Date().toISOString().slice(0, 10);
+      downloadBlob(blob, `Village_Record_LocalCache_${stamp}.json`);
+      pushToast('success', `Downloaded ${allBills.length.toLocaleString()} cached records (0 cloud reads).`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Local backup export failed');
+    }
+  };
+
   const handleRestoreBackup = () => {
     if (!user || !restoreFile) {
       pushToast('error', 'Choose a .json backup file first.');
@@ -1754,6 +1864,41 @@ export default function App() {
         )}
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6">
+          {cloudQuotaBanner && (
+            <div className="no-print mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+              <span>{cloudQuotaBanner}</span>
+              <button
+                type="button"
+                onClick={() => setCloudQuotaBanner('')}
+                className="font-medium underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          {partialCacheMode && cloudBillTotal !== null && allBills.length < cloudBillTotal && (
+            <div className="no-print mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-300 bg-white px-4 py-3 text-xs text-slate-700">
+              <span>
+                <strong className="text-slate-900">Quota-Safe Mode:</strong> Cloud holds{' '}
+                <strong className="font-mono-num">{cloudBillTotal.toLocaleString()}</strong> bills;{' '}
+                <strong className="font-mono-num">{allBills.length.toLocaleString()}</strong> are loaded in this browser to protect the 50,000/day free read limit. Load any village on demand in Records, or sync all when needed.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmState({
+                    title: 'Sync All Cloud Records?',
+                    message: `This will read all ${cloudBillTotal.toLocaleString()} bills from Firestore (which uses ${cloudBillTotal.toLocaleString()} of your 50,000 daily free reads). Continue?`,
+                    confirmLabel: 'Sync All',
+                    onConfirm: () => loadBills(true),
+                  });
+                }}
+                className="whitespace-nowrap rounded-md border border-slate-300 bg-slate-50 px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100"
+              >
+                Sync All ({cloudBillTotal.toLocaleString()})
+              </button>
+            </div>
+          )}
           {/* ---------------- DASHBOARD ---------------- */}
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
@@ -2018,12 +2163,30 @@ export default function App() {
                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
                   <button
                     type="button"
-                    onClick={() => loadBills(true)}
+                    onClick={() => loadBills(false)}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#14532D] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#166534]"
                   >
-                    <Filter className="h-3.5 w-3.5" />
-                    Refresh Cloud
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Sync Updates
                   </button>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      list="village-datalist"
+                      value={cloudVillagePick}
+                      onChange={(e) => setCloudVillagePick(e.target.value)}
+                      placeholder="Village from cloud..."
+                      className="w-40 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={loadingVillage}
+                      onClick={() => handleLoadVillageFromCloud(cloudVillagePick)}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <Filter className="h-3.5 w-3.5" />
+                      {loadingVillage ? 'Loading...' : 'Load Village'}
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={clearFilters}
@@ -2082,9 +2245,10 @@ export default function App() {
               </div>
 
               <div className="rounded-lg border border-slate-200 bg-white">
-                <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3 text-xs text-slate-600">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3 text-xs text-slate-600">
                   <span className="font-mono-num font-medium">
-                    {bills.length} / {allBills.length} records
+                    Showing {Math.min(recordsDisplayLimit, bills.length)} of {bills.length} matched ({allBills.length} cached
+                    {cloudBillTotal !== null ? ` · ${cloudBillTotal.toLocaleString()} in cloud` : ''})
                   </span>
                 </div>
 
@@ -2136,7 +2300,7 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {bills.map((r) => {
+                        {bills.slice(0, recordsDisplayLimit).map((r) => {
                           const canModifyRow =
                             user.role === 'admin' ||
                             (user.role === 'operator' && r.payment_status !== 'Paid');
@@ -2214,6 +2378,17 @@ export default function App() {
                         })}
                       </tbody>
                     </table>
+                    {bills.length > recordsDisplayLimit && (
+                      <div className="flex items-center justify-center gap-3 border-t border-slate-200 px-4 py-3 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setRecordsDisplayLimit((n) => n + 250)}
+                          className="rounded-md border border-slate-300 bg-white px-4 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          Show +250 More ({bills.length - recordsDisplayLimit} remaining)
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -2588,7 +2763,7 @@ export default function App() {
                 </h2>
                 <button
                   type="button"
-                  onClick={() => loadBills(true)}
+                  onClick={() => loadBills(false)}
                   className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -2761,7 +2936,7 @@ export default function App() {
                   </a>
                   <button
                     type="button"
-                    onClick={() => loadBills(true)}
+                    onClick={() => loadBills(false)}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
@@ -2804,7 +2979,7 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {bills.map((r) => {
+                      {bills.slice(0, payDisplayLimit).map((r) => {
                         const canModifyRow =
                           user.role === 'admin' ||
                           (user.role === 'operator' && r.payment_status !== 'Paid');
@@ -2879,6 +3054,17 @@ export default function App() {
                       })}
                     </tbody>
                   </table>
+                  {bills.length > payDisplayLimit && (
+                    <div className="flex items-center justify-center border-t border-slate-200 px-4 py-3 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setPayDisplayLimit((n) => n + 250)}
+                        className="rounded-md border border-slate-300 bg-white px-4 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Show +250 More ({bills.length - payDisplayLimit} remaining)
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -3264,11 +3450,19 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={handleDownloadJsonBackup}
+                    onClick={handleDownloadLocalCacheBackup}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534]"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Download Full JSON Backup
+                    Download Local Cache JSON (0 Cloud Reads)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadJsonBackup}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download Full Cloud JSON
                   </button>
                   <input
                     type="file"
