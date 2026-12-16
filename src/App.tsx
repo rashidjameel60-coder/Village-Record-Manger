@@ -47,6 +47,7 @@ import {
   addLocationCloud,
   bulkDeleteBillsCloud,
   checkPaymentsBatchCloud,
+  CloudQuotaError,
   computeFacets,
   computeReportsFromBills,
   createOrUpdateBillCloud,
@@ -58,14 +59,18 @@ import {
   fetchAppSettingsCloud,
   fetchImportsCloud,
   fetchLocationsFromCloud,
+  fetchUpdatedBillsCloud,
   fetchUsersAdminCloud,
   filterBillsLocal,
+  FIRESTORE_QUOTA_UPGRADE_URL,
   importPdfClientSide,
+  isQuotaExceededError,
   mapFirebaseAuthError,
   reconcilePortalTableCloud,
   restoreJsonBackupCloud,
   saveAppSettingsCloud,
   seedDefaultLocationsIfEmpty,
+  sortBillsList,
   syncOfflineOpsCloud,
   updatePaymentManualCloud,
   updateUserAdminCloud,
@@ -241,12 +246,22 @@ export default function App() {
   const [impDetected, setImpDetected] = useState<PdfInspectResult | null>(null);
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState('');
+  const [importLiveStats, setImportLiveStats] = useState<{
+    done: number;
+    total: number;
+    added: number;
+    skipped: number;
+    errors: number;
+  } | null>(null);
+  const [importQuotaNotice, setImportQuotaNotice] = useState('');
   const [importSummary, setImportSummary] = useState<{
     filename: string;
     pages: number;
     added: number;
     duplicates: number;
     errors: number;
+    skippedFiles?: number;
+    stoppedEarly?: boolean;
     failed_pages: (FailedPageInfo & { filename?: string; village?: string })[];
     files?: {
       filename: string;
@@ -255,11 +270,12 @@ export default function App() {
       added: number;
       duplicates: number;
       errors: number;
-      status: 'ok' | 'error';
+      status: 'ok' | 'skipped' | 'error';
       message?: string;
     }[];
   } | null>(null);
   const impFileInputRef = useRef<HTMLInputElement | null>(null);
+  const stopImportRef = useRef(false);
 
   // Payments tab state
   const [selectedPayIds, setSelectedPayIds] = useState<string[]>([]);
@@ -389,25 +405,56 @@ export default function App() {
     [isAuthorized, user]
   );
 
-  const loadBills = useCallback(async () => {
-    if (!isAuthorized) return;
-    setBillsLoading(true);
-    try {
-      if (navigator.onLine) {
+  const loadBills = useCallback(
+    async (forceFull = false) => {
+      if (!isAuthorized) return;
+      setBillsLoading(true);
+      try {
+        const cached = await OfflineStore.getAllBills();
+        if (cached.length > 0) {
+          setAllBills(sortBillsList(cached));
+        }
+
+        if (!navigator.onLine) return;
+
+        const lastSyncMs = await OfflineStore.getMeta<number>('lastBillsSyncMs');
+        if (!forceFull && cached.length > 0 && typeof lastSyncMs === 'number' && lastSyncMs > 0) {
+          const updated = await fetchUpdatedBillsCloud(lastSyncMs);
+          if (updated.length > 0) {
+            const mergedMap = new Map<string, Bill>();
+            for (const b of cached) mergedMap.set(b.id, b);
+            for (const b of updated) mergedMap.set(b.id, b);
+            const merged = sortBillsList(Array.from(mergedMap.values()));
+            setAllBills(merged);
+            await OfflineStore.putAllBills(merged);
+            await loadLocations(merged);
+          } else {
+            await loadLocations(cached);
+          }
+          await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
+          return;
+        }
+
         const rows = await fetchAllBillsCloud();
         setAllBills(rows);
         await OfflineStore.putAllBills(rows);
+        await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
         await loadLocations(rows);
-        return;
+      } catch (err) {
+        if (err instanceof CloudQuotaError || isQuotaExceededError(err)) {
+          pushToast(
+            'error',
+            'Firestore daily read quota reached. Showing locally cached records until daily reset.'
+          );
+        } else {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to load bills');
+        }
+      } finally {
+        setBillsLoading(false);
       }
-      const cached = await OfflineStore.getAllBills();
-      setAllBills(cached);
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Failed to load bills');
-    } finally {
-      setBillsLoading(false);
-    }
-  }, [isAuthorized, loadLocations, pushToast]);
+    },
+    [isAuthorized, loadLocations, pushToast]
+  );
 
   const loadImportHistory = useCallback(async () => {
     if (!navigator.onLine || !isAuthorized) return;
@@ -791,12 +838,24 @@ export default function App() {
       pushToast('error', 'Please select one or more PDF files.');
       return;
     }
+    stopImportRef.current = false;
     setImporting(true);
+    setImportQuotaNotice('');
     setImportProgress('Starting import...');
     setImportSummary(null);
+    setImportLiveStats(
+      impFiles.length > 1
+        ? { done: 0, total: impFiles.length, added: 0, skipped: 0, errors: 0 }
+        : null
+    );
 
     try {
       const existingPsids = new Set(allBills.map((b) => b.psid));
+      const knownLocationKeys = new Set(
+        locations.locations.map(
+          (l) => `${l.district.toLowerCase()}|${l.tehsil.toLowerCase()}|${l.village.toLowerCase()}`
+        )
+      );
       const isBatch = impFiles.length > 1;
       type PerFileResult = {
         filename: string;
@@ -805,18 +864,23 @@ export default function App() {
         added: number;
         duplicates: number;
         errors: number;
-        status: 'ok' | 'error';
+        status: 'ok' | 'skipped' | 'error';
         message?: string;
         failed_pages: (FailedPageInfo & { filename?: string; village?: string })[];
       };
 
-      const orderedResults: PerFileResult[] = new Array(impFiles.length);
+      const orderedResults: (PerFileResult | undefined)[] = new Array(impFiles.length);
+      const newlyAddedBills: Bill[] = [];
       let nextIdx = 0;
       let finishedCount = 0;
+      let liveAdded = 0;
+      let liveSkipped = 0;
+      let liveErrors = 0;
+      let hitQuota = false;
       const FILE_CONCURRENCY = isBatch ? 2 : 1;
 
       const worker = async () => {
-        while (nextIdx < impFiles.length) {
+        while (nextIdx < impFiles.length && !stopImportRef.current) {
           const idx = nextIdx++;
           const f = impFiles[idx];
           const prefix = isBatch
@@ -831,29 +895,57 @@ export default function App() {
               tehsil: impTehsil,
               village: isBatch ? '' : impVillage,
               preferPdfMetadata: isBatch,
+              skipAlreadyImported: isBatch,
+              knownLocationKeys,
               allowReimport: impReimport,
               existingPsids,
               onProgress: (msg) => setImportProgress(`${prefix}${msg}`),
             });
 
-            orderedResults[idx] = {
-              filename: res.filename,
-              village: res.village,
-              pages: res.pages,
-              added: res.added,
-              duplicates: res.duplicates,
-              errors: res.errors,
-              status: 'ok',
-              failed_pages: res.failed_pages.map((fp) => ({
-                ...fp,
+            if (res.addedBills.length > 0) {
+              newlyAddedBills.push(...res.addedBills);
+            }
+
+            if (res.skippedFile) {
+              liveSkipped++;
+              orderedResults[idx] = {
                 filename: res.filename,
                 village: res.village,
-              })),
-            };
+                pages: 0,
+                added: 0,
+                duplicates: 0,
+                errors: 0,
+                status: 'skipped',
+                message: 'Already imported (skipped)',
+                failed_pages: [],
+              };
+            } else {
+              liveAdded += res.added;
+              liveErrors += res.errors;
+              orderedResults[idx] = {
+                filename: res.filename,
+                village: res.village,
+                pages: res.pages,
+                added: res.added,
+                duplicates: res.duplicates,
+                errors: res.errors,
+                status: 'ok',
+                failed_pages: res.failed_pages.map((fp) => ({
+                  ...fp,
+                  filename: res.filename,
+                  village: res.village,
+                })),
+              };
+            }
           } catch (fileErr) {
+            if (isQuotaExceededError(fileErr)) {
+              hitQuota = true;
+              stopImportRef.current = true;
+            }
             if (!isBatch) {
               throw fileErr;
             }
+            liveErrors++;
             const msg = fileErr instanceof Error ? fileErr.message : 'Import failed';
             orderedResults[idx] = {
               filename: f.name,
@@ -868,6 +960,15 @@ export default function App() {
             };
           } finally {
             finishedCount++;
+            if (isBatch) {
+              setImportLiveStats({
+                done: finishedCount,
+                total: impFiles.length,
+                added: liveAdded,
+                skipped: liveSkipped,
+                errors: liveErrors,
+              });
+            }
           }
         }
       };
@@ -880,7 +981,18 @@ export default function App() {
       let totalAdded = 0;
       let totalDuplicates = 0;
       let totalErrors = 0;
+      let totalSkippedFiles = 0;
       const allFailed: (FailedPageInfo & { filename?: string; village?: string })[] = [];
+      const compactResults: {
+        filename: string;
+        village: string;
+        pages: number;
+        added: number;
+        duplicates: number;
+        errors: number;
+        status: 'ok' | 'skipped' | 'error';
+        message?: string;
+      }[] = [];
 
       for (const r of orderedResults) {
         if (!r) continue;
@@ -888,34 +1000,60 @@ export default function App() {
         totalAdded += r.added;
         totalDuplicates += r.duplicates;
         totalErrors += r.errors;
+        if (r.status === 'skipped') totalSkippedFiles++;
         allFailed.push(...r.failed_pages);
+        const { failed_pages: _fp, ...rest } = r;
+        compactResults.push(rest);
       }
 
-      const perFileResults = orderedResults.map(({ failed_pages: _fp, ...rest }) => rest);
+      if (newlyAddedBills.length > 0) {
+        const mergedMap = new Map<string, Bill>();
+        for (const b of allBills) mergedMap.set(b.id, b);
+        for (const b of newlyAddedBills) mergedMap.set(b.id, b);
+        const nextAll = sortBillsList(Array.from(mergedMap.values()));
+        setAllBills(nextAll);
+        await OfflineStore.putAllBills(nextAll);
+        await OfflineStore.setMeta('lastBillsSyncMs', Date.now());
+      }
+
+      const stoppedEarly = stopImportRef.current && compactResults.length < impFiles.length;
+      if (hitQuota) {
+        setImportQuotaNotice(
+          'Firestore daily free-tier write quota (40,000 writes/day) has been reached. Records uploaded before this point are safely saved in the cloud. Wait until the daily reset (midnight Pacific / ~1:00 PM PKT) or upgrade your Firebase project to Blaze, then re-select the remaining files (keep "Retry failed pages" unchecked to auto-skip completed PDFs).'
+        );
+      }
 
       setImportSummary({
         filename: isBatch
-          ? `${impFiles.length} PDF files`
-          : perFileResults[0]?.filename || impFiles[0].name,
+          ? `${compactResults.length} / ${impFiles.length} PDF files`
+          : compactResults[0]?.filename || impFiles[0].name,
         pages: totalPages,
         added: totalAdded,
         duplicates: totalDuplicates,
         errors: totalErrors,
+        skippedFiles: totalSkippedFiles,
+        stoppedEarly,
         failed_pages: allFailed,
-        files: isBatch ? perFileResults : undefined,
+        files: isBatch ? compactResults : undefined,
       });
 
       pushToast(
-        totalErrors > 0 ? 'info' : 'success',
-        `Imported ${totalAdded} bills across ${impFiles.length} PDF(s) (${totalPages} pages, ${totalDuplicates} duplicates skipped, ${totalErrors} errors).`
+        hitQuota || totalErrors > 0 ? 'info' : 'success',
+        `Imported ${totalAdded} bills (${totalSkippedFiles} PDFs already imported & skipped, ${totalErrors} errors).`
       );
-      await loadBills();
       await loadImportHistory();
     } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setImportQuotaNotice(
+          'Firestore daily free-tier write quota (40,000 writes/day) has been reached. Wait for the daily reset (~1:00 PM PKT) or upgrade your Firebase project to Blaze.'
+        );
+      }
       pushToast('error', err instanceof Error ? err.message : 'Import failed');
     } finally {
       setImporting(false);
       setImportProgress('');
+      setImportLiveStats(null);
+      stopImportRef.current = false;
     }
   };
 
@@ -1880,7 +2018,7 @@ export default function App() {
                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
                   <button
                     type="button"
-                    onClick={() => loadBills()}
+                    onClick={() => loadBills(true)}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#14532D] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#166534]"
                   >
                     <Filter className="h-3.5 w-3.5" />
@@ -2204,7 +2342,19 @@ export default function App() {
                     </label>
                   </div>
 
-                  <div className="flex justify-end sm:col-span-2">
+                  <div className="flex flex-wrap items-center justify-end gap-2 sm:col-span-2">
+                    {importing && impFiles.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          stopImportRef.current = true;
+                          setImportProgress('Stopping after current file(s)...');
+                        }}
+                        className="rounded-md border border-red-300 bg-white px-4 py-2 text-xs font-medium text-red-700 hover:bg-red-50"
+                      >
+                        Stop Batch
+                      </button>
+                    )}
                     <button
                       type="submit"
                       disabled={importing || !canEdit}
@@ -2220,6 +2370,38 @@ export default function App() {
                   </div>
                 </form>
 
+                {importLiveStats && (
+                  <div className="mt-3 flex flex-wrap items-center gap-4 rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
+                    <span className="font-mono-num font-semibold text-slate-900">
+                      Files: {importLiveStats.done} / {importLiveStats.total}
+                    </span>
+                    <span className="font-mono-num text-emerald-700">
+                      Added: {importLiveStats.added}
+                    </span>
+                    <span className="font-mono-num text-slate-600">
+                      Already Imported (Skipped): {importLiveStats.skipped}
+                    </span>
+                    <span className="font-mono-num text-red-700">
+                      Errors: {importLiveStats.errors}
+                    </span>
+                  </div>
+                )}
+
+                {importQuotaNotice && (
+                  <div className="mt-4 rounded-md border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-900">
+                    <p className="font-semibold">Cloud Daily Write Limit Reached</p>
+                    <p className="mt-1 leading-relaxed">{importQuotaNotice}</p>
+                    <a
+                      href={FIRESTORE_QUOTA_UPGRADE_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-2 inline-block font-semibold underline"
+                    >
+                      Open Firebase Database Plan Settings
+                    </a>
+                  </div>
+                )}
+
                 {importSummary && (
                   <div className="mt-5 border-t border-slate-200 pt-4">
                     <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
@@ -2232,6 +2414,15 @@ export default function App() {
                       <span className="font-mono-num text-emerald-700">
                         Added: {importSummary.added}
                       </span>
+                      {typeof importSummary.skippedFiles === 'number' &&
+                        importSummary.skippedFiles > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-num text-slate-600">
+                              Files Skipped: {importSummary.skippedFiles}
+                            </span>
+                          </>
+                        )}
                       <span aria-hidden="true">·</span>
                       <span className="font-mono-num">
                         Duplicates Skipped: {importSummary.duplicates}
@@ -2243,7 +2434,7 @@ export default function App() {
                     </div>
 
                     {importSummary.files && importSummary.files.length > 1 && (
-                      <div className="mt-4 overflow-x-auto rounded-md border border-slate-200">
+                      <div className="mt-4 max-h-96 overflow-auto rounded-md border border-slate-200">
                         <table className="w-full border-collapse text-xs">
                           <thead>
                             <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
@@ -2276,6 +2467,10 @@ export default function App() {
                                 <td className="px-3 py-2 text-slate-600">
                                   {item.status === 'ok' ? (
                                     <span className="font-medium text-emerald-700">Completed</span>
+                                  ) : item.status === 'skipped' ? (
+                                    <span className="font-medium text-slate-500">
+                                      Already Imported
+                                    </span>
                                   ) : (
                                     <span className="text-red-700">{item.message || 'Failed'}</span>
                                   )}
@@ -2393,7 +2588,7 @@ export default function App() {
                 </h2>
                 <button
                   type="button"
-                  onClick={loadBills}
+                  onClick={() => loadBills(true)}
                   className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -2566,7 +2761,7 @@ export default function App() {
                   </a>
                   <button
                     type="button"
-                    onClick={() => loadBills()}
+                    onClick={() => loadBills(true)}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />

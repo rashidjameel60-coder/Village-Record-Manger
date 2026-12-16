@@ -9,6 +9,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocs,
   limit,
@@ -16,9 +17,15 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
+  where,
   writeBatch,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 import { db, getSecondaryAuth, handleFirestoreError, OperationType } from './firebase';
 import {
@@ -43,6 +50,48 @@ import type {
 } from '../types';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'rashidjameel60@gmail.com';
+export const FIRESTORE_QUOTA_UPGRADE_URL =
+  'https://console.firebase.google.com/project/fresh-winter-rc43l/firestore/databases/ai-studio-villagerecordman-c2ea98de-2788-4b2f-a45d-5f052130b02e/data?openUpgradeDialog=true';
+
+export class CloudQuotaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CloudQuotaError';
+  }
+}
+
+export function isQuotaExceededError(err: unknown): boolean {
+  if (err instanceof CloudQuotaError) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  return (
+    code === 'resource-exhausted' ||
+    /quota exceeded|resource[-_ ]exhausted|free daily/i.test(msg)
+  );
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(
+              `${label} timed out after ${Math.round(ms / 1000)}s (network stalled or Firestore daily quota reached).`
+            )
+          );
+        }, ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 export const DEFAULT_DISTRICTS: Record<string, string[]> = {
   Sahiwal: ['Sahiwal', 'Chichawatni'],
@@ -317,47 +366,39 @@ export async function addLocationCloud(
   }
 }
 
-export async function fetchAllBillsCloud(): Promise<Bill[]> {
-  let snap;
-  try {
-    snap = await getDocs(query(collection(db, 'bills'), limit(10000)));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'bills');
-  }
+function docToBill(id: string, x: Record<string, unknown>): Bill {
+  return {
+    id,
+    district: String(x.district || ''),
+    tehsil: String(x.tehsil || ''),
+    village: String(x.village || ''),
+    year: x.year != null ? Number(x.year) : null,
+    season: String(x.season || ''),
+    khata: String(x.khata || ''),
+    owner: String(x.owner || ''),
+    father: String(x.father || ''),
+    psid: String(x.psid || id),
+    issue_date: String(x.issue_date || ''),
+    due_date: String(x.due_date || ''),
+    amount_before: x.amount_before != null ? Number(x.amount_before) : null,
+    amount_after: x.amount_after != null ? Number(x.amount_after) : null,
+    area: String(x.area || ''),
+    bill_number: String(x.bill_number || ''),
+    payment_status: coerceStatus(x.payment_status),
+    payment_date: String(x.payment_date || ''),
+    payment_method: String(x.payment_method || ''),
+    verification_note: String(x.verification_note || ''),
+    verified_at: String(x.verified_at || ''),
+    source_pdf: String(x.source_pdf || ''),
+    source_page: x.source_page != null ? Number(x.source_page) : null,
+    createdBy: String(x.createdBy || ''),
+    imported_at: formatTs(x.importedAt),
+    updated_at: formatTs(x.updatedAt),
+  };
+}
 
-  const rows: Bill[] = snap.docs.map((d) => {
-    const x = d.data() as Record<string, unknown>;
-    return {
-      id: d.id,
-      district: String(x.district || ''),
-      tehsil: String(x.tehsil || ''),
-      village: String(x.village || ''),
-      year: x.year != null ? Number(x.year) : null,
-      season: String(x.season || ''),
-      khata: String(x.khata || ''),
-      owner: String(x.owner || ''),
-      father: String(x.father || ''),
-      psid: String(x.psid || d.id),
-      issue_date: String(x.issue_date || ''),
-      due_date: String(x.due_date || ''),
-      amount_before: x.amount_before != null ? Number(x.amount_before) : null,
-      amount_after: x.amount_after != null ? Number(x.amount_after) : null,
-      area: String(x.area || ''),
-      bill_number: String(x.bill_number || ''),
-      payment_status: coerceStatus(x.payment_status),
-      payment_date: String(x.payment_date || ''),
-      payment_method: String(x.payment_method || ''),
-      verification_note: String(x.verification_note || ''),
-      verified_at: String(x.verified_at || ''),
-      source_pdf: String(x.source_pdf || ''),
-      source_page: x.source_page != null ? Number(x.source_page) : null,
-      createdBy: String(x.createdBy || ''),
-      imported_at: formatTs(x.importedAt),
-      updated_at: formatTs(x.updatedAt),
-    };
-  });
-
-  rows.sort((a, b) => {
+export function sortBillsList(rows: Bill[]): Bill[] {
+  return rows.sort((a, b) => {
     const cmp1 = `${a.district}|${a.tehsil}|${a.village}`.localeCompare(
       `${b.district}|${b.tehsil}|${b.village}`
     );
@@ -369,8 +410,58 @@ export async function fetchAllBillsCloud(): Promise<Bill[]> {
     if (!Number.isNaN(ka) && !Number.isNaN(kb) && ka !== kb) return ka - kb;
     return a.khata.localeCompare(b.khata) || a.owner.localeCompare(b.owner);
   });
+}
 
-  return rows;
+export async function fetchAllBillsCloud(): Promise<Bill[]> {
+  const rows: Bill[] = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  const PAGE_SIZE = 5000;
+
+  try {
+    for (let page = 0; page < 15; page++) {
+      const q: Query<DocumentData> = cursor
+        ? query(collection(db, 'bills'), orderBy(documentId()), startAfter(cursor), limit(PAGE_SIZE))
+        : query(collection(db, 'bills'), orderBy(documentId()), limit(PAGE_SIZE));
+      const snap: QuerySnapshot<DocumentData> = await withTimeout(
+        getDocs(q),
+        30000,
+        'Loading bills'
+      );
+      for (const d of snap.docs) {
+        rows.push(docToBill(d.id, d.data() as Record<string, unknown>));
+      }
+      if (snap.docs.length < PAGE_SIZE) break;
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      throw new CloudQuotaError(
+        'Firestore daily read quota reached (50,000 reads/day on free plan). Using local cached records if available.'
+      );
+    }
+    handleFirestoreError(err, OperationType.LIST, 'bills');
+  }
+
+  return sortBillsList(rows);
+}
+
+export async function fetchUpdatedBillsCloud(sinceMs: number): Promise<Bill[]> {
+  const safeSince = Timestamp.fromMillis(Math.max(0, sinceMs - 120_000));
+  try {
+    const snap = await withTimeout(
+      getDocs(query(collection(db, 'bills'), where('updatedAt', '>', safeSince), limit(5000))),
+      20000,
+      'Syncing recent updates'
+    );
+    return snap.docs.map((d) => docToBill(d.id, d.data() as Record<string, unknown>));
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      throw new CloudQuotaError(
+        'Firestore daily read quota reached. Showing locally cached records.'
+      );
+    }
+    handleFirestoreError(err, OperationType.LIST, 'bills');
+  }
 }
 
 export function computeFacets(allBills: Bill[]): BillsFacets {
@@ -780,6 +871,8 @@ export async function importPdfClientSide(params: {
   tehsil: string;
   village: string;
   preferPdfMetadata?: boolean;
+  skipAlreadyImported?: boolean;
+  knownLocationKeys?: Set<string>;
   allowReimport: boolean;
   existingPsids: Set<string>;
   onProgress?: (msg: string) => void;
@@ -790,22 +883,57 @@ export async function importPdfClientSide(params: {
   added: number;
   duplicates: number;
   errors: number;
+  skippedFile?: boolean;
   failed_pages: FailedPageInfo[];
+  addedBills: Bill[];
 }> {
-  const { uid, userName, file, preferPdfMetadata, allowReimport, existingPsids, onProgress } = params;
+  const {
+    uid,
+    userName,
+    file,
+    preferPdfMetadata,
+    skipAlreadyImported,
+    knownLocationKeys,
+    allowReimport,
+    existingPsids,
+    onProgress,
+  } = params;
+  const safeName = clip(file.name.replace(/[^\w.\-() ]+/g, '_') || 'abiana.pdf', 200);
   const rawBuffer = await file.arrayBuffer();
   const sha = await computeSha256Hex(rawBuffer);
 
   const importRef = doc(db, 'imports', sha);
   let oldSnap;
   try {
-    oldSnap = await getDoc(importRef);
+    oldSnap = await withTimeout(getDoc(importRef), 20000, `Checking ${safeName}`);
   } catch (err) {
+    if (isQuotaExceededError(err)) {
+      throw new CloudQuotaError(
+        'Firestore daily quota reached (free tier). Wait for daily reset or upgrade to Blaze.'
+      );
+    }
     handleFirestoreError(err, OperationType.GET, `imports/${sha}`);
   }
 
   if (oldSnap.exists() && !allowReimport) {
-    const oldData = oldSnap.data() as { filename?: string; importedAt?: unknown };
+    const oldData = oldSnap.data() as {
+      filename?: string;
+      village?: string;
+      importedAt?: unknown;
+    };
+    if (skipAlreadyImported) {
+      return {
+        filename: oldData.filename || safeName,
+        village: oldData.village || file.name.replace(/\.pdf$/i, '').trim(),
+        pages: 0,
+        added: 0,
+        duplicates: 0,
+        errors: 0,
+        skippedFile: true,
+        failed_pages: [],
+        addedBills: [],
+      };
+    }
     throw new Error(
       `This exact PDF (${oldData.filename || file.name}) was already imported at ${formatTs(
         oldData.importedAt
@@ -813,8 +941,10 @@ export async function importPdfClientSide(params: {
     );
   }
 
-  // Save raw PDF locally in IndexedDB concurrently with PDF text extraction
-  const blobSavePromise = OfflineStore.putPdfBlob(sha, rawBuffer);
+  // Save raw PDF locally in IndexedDB concurrently (capped with 4s timeout so storage limits never stall upload)
+  const blobSavePromise = withTimeout(OfflineStore.putPdfBlob(sha, rawBuffer), 4000, 'Local cache').catch(
+    () => {}
+  );
 
   onProgress?.('Extracting PDF pages...');
   const extractedPages = await extractPdfPagesBrowser(rawBuffer, (done, total) => {
@@ -857,15 +987,15 @@ export async function importPdfClientSide(params: {
     throw new Error('District, Tehsil, and Village name are required');
   }
 
-  const safeName = clip(file.name.replace(/[^\w.\-() ]+/g, '_') || 'abiana.pdf', 200);
   const pages = extractedPages.length;
   let added = 0;
   let duplicates = 0;
   let errors = 0;
   const failedPages: FailedPageInfo[] = [];
 
-  const toWrite: { psid: string; payload: Record<string, unknown> }[] = [];
+  const toWrite: { psid: string; payload: Record<string, unknown>; bill: Bill }[] = [];
   const seenInFile = new Set<string>();
+  const nowStr = new Date().toISOString().slice(0, 19).replace('T', ' ');
 
   for (const p of extractedPages) {
     try {
@@ -888,34 +1018,78 @@ export async function importPdfClientSide(params: {
       seenInFile.add(psid);
       existingPsids.add(psid);
 
+      const bDistrict = clip(parsed.district || district, 80);
+      const bTehsil = clip(parsed.tehsil || tehsil, 80);
+      const bVillage = clip(parsed.village || village, 120);
+      const bYear = coerceYear(parsed.year);
+      const bSeason = coerceSeason(parsed.season);
+      const bKhata = clip(parsed.khata, 60);
+      const bOwner = clip(parsed.owner, 160);
+      const bFather = clip(parsed.father, 160);
+      const bIssue = clip(parsed.issue_date, 30);
+      const bDue = clip(parsed.due_date, 30);
+      const bBefore = coerceMoney(parsed.amount_before);
+      const bAfter = coerceMoney(parsed.amount_after);
+      const bArea = clip(parsed.area, 80);
+      const bBillNo = clip(parsed.bill_number, 60);
+      const bPage = Math.trunc(p.pageNumber);
+
       toWrite.push({
         psid,
         payload: {
-          district: clip(parsed.district || district, 80),
-          tehsil: clip(parsed.tehsil || tehsil, 80),
-          village: clip(parsed.village || village, 120),
-          year: coerceYear(parsed.year),
-          season: coerceSeason(parsed.season),
-          khata: clip(parsed.khata, 60),
-          owner: clip(parsed.owner, 160),
-          father: clip(parsed.father, 160),
+          district: bDistrict,
+          tehsil: bTehsil,
+          village: bVillage,
+          year: bYear,
+          season: bSeason,
+          khata: bKhata,
+          owner: bOwner,
+          father: bFather,
           psid,
-          issue_date: clip(parsed.issue_date, 30),
-          due_date: clip(parsed.due_date, 30),
-          amount_before: coerceMoney(parsed.amount_before),
-          amount_after: coerceMoney(parsed.amount_after),
-          area: clip(parsed.area, 80),
-          bill_number: clip(parsed.bill_number, 60),
+          issue_date: bIssue,
+          due_date: bDue,
+          amount_before: bBefore,
+          amount_after: bAfter,
+          area: bArea,
+          bill_number: bBillNo,
           payment_status: 'Unverified',
           payment_date: '',
           payment_method: '',
           verification_note: '',
           verified_at: '',
           source_pdf: sha,
-          source_page: Math.trunc(p.pageNumber),
+          source_page: bPage,
           createdBy: uid,
           importedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
+        },
+        bill: {
+          id: psid,
+          district: bDistrict,
+          tehsil: bTehsil,
+          village: bVillage,
+          year: bYear,
+          season: bSeason,
+          khata: bKhata,
+          owner: bOwner,
+          father: bFather,
+          psid,
+          issue_date: bIssue,
+          due_date: bDue,
+          amount_before: bBefore,
+          amount_after: bAfter,
+          area: bArea,
+          bill_number: bBillNo,
+          payment_status: 'Unverified',
+          payment_date: '',
+          payment_method: '',
+          verification_note: '',
+          verified_at: '',
+          source_pdf: sha,
+          source_page: bPage,
+          createdBy: uid,
+          imported_at: nowStr,
+          updated_at: nowStr,
         },
       });
       added++;
@@ -929,72 +1103,110 @@ export async function importPdfClientSide(params: {
     }
   }
 
-  const BATCH_SIZE = 450;
-  const PARALLEL_BATCHES = 3;
-  const chunks: { psid: string; payload: Record<string, unknown> }[][] = [];
+  const BATCH_SIZE = 400;
+  const PARALLEL_BATCHES = 2;
+  const chunks: { psid: string; payload: Record<string, unknown>; bill: Bill }[][] = [];
   for (let i = 0; i < toWrite.length; i += BATCH_SIZE) {
     chunks.push(toWrite.slice(i, i + BATCH_SIZE));
   }
 
+  const savedBills: Bill[] = [];
   let savedCount = 0;
   for (let c = 0; c < chunks.length; c += PARALLEL_BATCHES) {
     const wave = chunks.slice(c, c + PARALLEL_BATCHES);
     const waveSize = wave.reduce((acc, ch) => acc + ch.length, 0);
     onProgress?.(`Saving to cloud (${savedCount + waveSize} / ${toWrite.length})...`);
     try {
-      await Promise.all(
-        wave.map((chunk) => {
-          const batch = writeBatch(db);
-          for (const item of chunk) {
-            batch.set(doc(db, 'bills', item.psid), item.payload);
-          }
-          return batch.commit();
-        })
+      await withTimeout(
+        Promise.all(
+          wave.map((chunk) => {
+            const batch = writeBatch(db);
+            for (const item of chunk) {
+              batch.set(doc(db, 'bills', item.psid), item.payload);
+            }
+            return batch.commit();
+          })
+        ),
+        45000,
+        `Saving ${safeName}`
       );
+      for (const chunk of wave) {
+        for (const item of chunk) savedBills.push(item.bill);
+      }
       savedCount += waveSize;
     } catch (err) {
+      if (isQuotaExceededError(err)) {
+        throw new CloudQuotaError(
+          'Firestore daily free-tier write limit (40,000 writes/day) reached. Remaining files paused safely.'
+        );
+      }
+      if (err instanceof Error && err.message.includes('timed out')) {
+        throw err;
+      }
       handleFirestoreError(err, OperationType.CREATE, 'bills');
     }
   }
+
+  const locKey = `${district.toLowerCase()}|${tehsil.toLowerCase()}|${village.toLowerCase()}`;
+  const addLocPromise =
+    knownLocationKeys && knownLocationKeys.has(locKey)
+      ? Promise.resolve()
+      : withTimeout(addLocationCloud(uid, district, tehsil, village), 20000, 'Saving location').then(
+          () => {
+            knownLocationKeys?.add(locKey);
+          }
+        );
 
   const writeLogPromise = (async () => {
     try {
       if (oldSnap.exists()) {
         const prevAdded = Number((oldSnap.data() as { added?: number }).added || 0);
-        await updateDoc(importRef, {
-          added: prevAdded + added,
-          duplicates,
-          errors,
-          pages,
-          importedByName: clip(userName, 120),
-          importedAt: serverTimestamp(),
-        });
+        await withTimeout(
+          updateDoc(importRef, {
+            added: prevAdded + added,
+            duplicates,
+            errors,
+            pages,
+            importedByName: clip(userName, 120),
+            importedAt: serverTimestamp(),
+          }),
+          20000,
+          'Updating import log'
+        );
       } else {
-        await setDoc(importRef, {
-          sha256: sha,
-          filename: safeName,
-          district,
-          tehsil,
-          village,
-          importedByUid: uid,
-          importedByName: clip(userName, 120),
-          importedAt: serverTimestamp(),
-          pages,
-          added,
-          duplicates,
-          errors,
-        });
+        await withTimeout(
+          setDoc(importRef, {
+            sha256: sha,
+            filename: safeName,
+            district,
+            tehsil,
+            village,
+            importedByUid: uid,
+            importedByName: clip(userName, 120),
+            importedAt: serverTimestamp(),
+            pages,
+            added,
+            duplicates,
+            errors,
+          }),
+          20000,
+          'Saving import log'
+        );
       }
     } catch (err) {
+      if (isQuotaExceededError(err)) {
+        throw new CloudQuotaError(
+          'Firestore daily free-tier write limit reached while saving import log.'
+        );
+      }
+      if (err instanceof Error && err.message.includes('timed out')) {
+        throw err;
+      }
       handleFirestoreError(err, OperationType.WRITE, `imports/${sha}`);
     }
   })();
 
-  await Promise.all([
-    addLocationCloud(uid, district, tehsil, village),
-    writeLogPromise,
-    blobSavePromise,
-  ]);
+  await Promise.all([addLocPromise, writeLogPromise, blobSavePromise]);
 
   return {
     filename: safeName,
@@ -1004,6 +1216,7 @@ export async function importPdfClientSide(params: {
     duplicates,
     errors,
     failed_pages: failedPages,
+    addedBills: savedBills,
   };
 }
 

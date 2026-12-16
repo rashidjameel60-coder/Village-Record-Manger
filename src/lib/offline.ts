@@ -28,44 +28,66 @@ function openDB(): Promise<IDBDatabase> {
 
 export const OfflineStore = {
   async putAllBills(items: Bill[]): Promise<void> {
-    const db = await openDB();
-    const tx = db.transaction('bills', 'readwrite');
-    const store = tx.objectStore('bills');
-    store.clear();
-    for (const item of items) {
-      // Strip Firestore Timestamp objects so IndexedDB structured clone succeeds
-      const clone: Bill = { ...item, _importedAtRaw: undefined };
-      store.put(clone);
+    try {
+      const db = await openDB();
+      const tx = db.transaction('bills', 'readwrite');
+      const store = tx.objectStore('bills');
+      store.clear();
+      for (const item of items) {
+        // Strip Firestore Timestamp objects so IndexedDB structured clone succeeds
+        const clone: Bill = { ...item, _importedAtRaw: undefined };
+        store.put(clone);
+      }
+      return await new Promise((resolve) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      });
+    } catch {
+      // ignore IndexedDB quota/storage errors
     }
-    return new Promise((resolve) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
   },
 
   async getAllBills(): Promise<Bill[]> {
-    const db = await openDB();
-    return new Promise((resolve) => {
-      const req = db.transaction('bills', 'readonly').objectStore('bills').getAll();
-      req.onsuccess = () => resolve((req.result as Bill[]) || []);
-      req.onerror = () => resolve([]);
-    });
+    try {
+      const db = await openDB();
+      return await new Promise((resolve) => {
+        const req = db.transaction('bills', 'readonly').objectStore('bills').getAll();
+        req.onsuccess = () => resolve((req.result as Bill[]) || []);
+        req.onerror = () => resolve([]);
+      });
+    } catch {
+      return [];
+    }
   },
 
   async setMeta<T>(key: string, value: T): Promise<void> {
-    const db = await openDB();
-    const tx = db.transaction('meta', 'readwrite');
-    tx.objectStore('meta').put({ key, value });
+    try {
+      const db = await openDB();
+      const tx = db.transaction('meta', 'readwrite');
+      tx.objectStore('meta').put({ key, value });
+      await new Promise<void>((resolve) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      });
+    } catch {
+      // ignore
+    }
   },
 
   async getMeta<T>(key: string): Promise<T | null> {
-    const db = await openDB();
-    return new Promise((resolve) => {
-      const req = db.transaction('meta', 'readonly').objectStore('meta').get(key);
-      req.onsuccess = () =>
-        resolve(req.result ? ((req.result as { value: T }).value ?? null) : null);
-      req.onerror = () => resolve(null);
-    });
+    try {
+      const db = await openDB();
+      return await new Promise((resolve) => {
+        const req = db.transaction('meta', 'readonly').objectStore('meta').get(key);
+        req.onsuccess = () =>
+          resolve(req.result ? ((req.result as { value: T }).value ?? null) : null);
+        req.onerror = () => resolve(null);
+      });
+    } catch {
+      return null;
+    }
   },
 
   async enqueueOp(op: OfflineOp): Promise<void> {
@@ -105,17 +127,23 @@ export const OfflineStore = {
     return new Promise((resolve) => {
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     });
   },
 
   async putPdfBlob(key: string, buffer: ArrayBuffer): Promise<void> {
-    const db = await openDB();
-    const tx = db.transaction('pdfBlobs', 'readwrite');
-    tx.objectStore('pdfBlobs').put({ key, buffer, savedAt: Date.now() });
-    return new Promise((resolve) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
+    try {
+      const db = await openDB();
+      const tx = db.transaction('pdfBlobs', 'readwrite');
+      tx.objectStore('pdfBlobs').put({ key, buffer, savedAt: Date.now() });
+      await new Promise<void>((resolve) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      });
+    } catch {
+      // ignore IndexedDB storage quota errors when caching large PDF batches
+    }
   },
 
   async getPdfBlob(key: string): Promise<ArrayBuffer | null> {
