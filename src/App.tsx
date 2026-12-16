@@ -798,12 +798,7 @@ export default function App() {
     try {
       const existingPsids = new Set(allBills.map((b) => b.psid));
       const isBatch = impFiles.length > 1;
-      let totalPages = 0;
-      let totalAdded = 0;
-      let totalDuplicates = 0;
-      let totalErrors = 0;
-      const allFailed: (FailedPageInfo & { filename?: string; village?: string })[] = [];
-      const perFileResults: {
+      type PerFileResult = {
         filename: string;
         village: string;
         pages: number;
@@ -812,77 +807,96 @@ export default function App() {
         errors: number;
         status: 'ok' | 'error';
         message?: string;
-      }[] = [];
+        failed_pages: (FailedPageInfo & { filename?: string; village?: string })[];
+      };
 
-      for (let i = 0; i < impFiles.length; i++) {
-        const f = impFiles[i];
-        const prefix = isBatch ? `[${i + 1}/${impFiles.length}] ${f.name}: ` : '';
-        try {
-          let targetDistrict = impDistrict;
-          let targetTehsil = impTehsil;
-          let targetVillage = impVillage;
+      const orderedResults: PerFileResult[] = new Array(impFiles.length);
+      let nextIdx = 0;
+      let finishedCount = 0;
+      const FILE_CONCURRENCY = isBatch ? 2 : 1;
 
-          if (isBatch) {
-            setImportProgress(`${prefix}Detecting District, Tehsil & Village...`);
-            try {
-              const meta = await inspectPdfMetadata(f);
-              targetDistrict = meta.district || impDistrict;
-              targetTehsil = meta.tehsil || impTehsil;
-              targetVillage = meta.village || f.name.replace(/\.pdf$/i, '').trim();
-            } catch {
-              targetVillage = f.name.replace(/\.pdf$/i, '').trim();
+      const worker = async () => {
+        while (nextIdx < impFiles.length) {
+          const idx = nextIdx++;
+          const f = impFiles[idx];
+          const prefix = isBatch
+            ? `[${finishedCount + 1}/${impFiles.length}] ${f.name}: `
+            : '';
+          try {
+            const res = await importPdfClientSide({
+              uid: user.uid,
+              userName: user.displayName,
+              file: f,
+              district: impDistrict,
+              tehsil: impTehsil,
+              village: isBatch ? '' : impVillage,
+              preferPdfMetadata: isBatch,
+              allowReimport: impReimport,
+              existingPsids,
+              onProgress: (msg) => setImportProgress(`${prefix}${msg}`),
+            });
+
+            orderedResults[idx] = {
+              filename: res.filename,
+              village: res.village,
+              pages: res.pages,
+              added: res.added,
+              duplicates: res.duplicates,
+              errors: res.errors,
+              status: 'ok',
+              failed_pages: res.failed_pages.map((fp) => ({
+                ...fp,
+                filename: res.filename,
+                village: res.village,
+              })),
+            };
+          } catch (fileErr) {
+            if (!isBatch) {
+              throw fileErr;
             }
-          }
-
-          const res = await importPdfClientSide({
-            uid: user.uid,
-            userName: user.displayName,
-            file: f,
-            district: targetDistrict,
-            tehsil: targetTehsil,
-            village: targetVillage,
-            allowReimport: impReimport,
-            existingPsids,
-            onProgress: (msg) => setImportProgress(`${prefix}${msg}`),
-          });
-
-          totalPages += res.pages;
-          totalAdded += res.added;
-          totalDuplicates += res.duplicates;
-          totalErrors += res.errors;
-          for (const fp of res.failed_pages) {
-            allFailed.push({ ...fp, filename: res.filename, village: res.village });
-          }
-          perFileResults.push({
-            filename: res.filename,
-            village: res.village,
-            pages: res.pages,
-            added: res.added,
-            duplicates: res.duplicates,
-            errors: res.errors,
-            status: 'ok',
-          });
-        } catch (fileErr) {
-          totalErrors++;
-          const msg = fileErr instanceof Error ? fileErr.message : 'Import failed';
-          perFileResults.push({
-            filename: f.name,
-            village: f.name.replace(/\.pdf$/i, '').trim(),
-            pages: 0,
-            added: 0,
-            duplicates: 0,
-            errors: 1,
-            status: 'error',
-            message: msg,
-          });
-          if (!isBatch) {
-            throw fileErr;
+            const msg = fileErr instanceof Error ? fileErr.message : 'Import failed';
+            orderedResults[idx] = {
+              filename: f.name,
+              village: f.name.replace(/\.pdf$/i, '').trim(),
+              pages: 0,
+              added: 0,
+              duplicates: 0,
+              errors: 1,
+              status: 'error',
+              message: msg,
+              failed_pages: [],
+            };
+          } finally {
+            finishedCount++;
           }
         }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(FILE_CONCURRENCY, impFiles.length) }, () => worker())
+      );
+
+      let totalPages = 0;
+      let totalAdded = 0;
+      let totalDuplicates = 0;
+      let totalErrors = 0;
+      const allFailed: (FailedPageInfo & { filename?: string; village?: string })[] = [];
+
+      for (const r of orderedResults) {
+        if (!r) continue;
+        totalPages += r.pages;
+        totalAdded += r.added;
+        totalDuplicates += r.duplicates;
+        totalErrors += r.errors;
+        allFailed.push(...r.failed_pages);
       }
 
+      const perFileResults = orderedResults.map(({ failed_pages: _fp, ...rest }) => rest);
+
       setImportSummary({
-        filename: isBatch ? `${impFiles.length} PDF files` : perFileResults[0]?.filename || impFiles[0].name,
+        filename: isBatch
+          ? `${impFiles.length} PDF files`
+          : perFileResults[0]?.filename || impFiles[0].name,
         pages: totalPages,
         added: totalAdded,
         duplicates: totalDuplicates,

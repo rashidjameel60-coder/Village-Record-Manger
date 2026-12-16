@@ -261,58 +261,79 @@ export async function extractPdfPagesBrowser(
 
   try {
     const total = doc.numPages;
-    for (let i = 1; i <= total; i++) {
-      const page = await doc.getPage(i);
-      const viewport = page.getViewport({ scale: 1.0 });
-      const content = await page.getTextContent();
+    const CONCURRENCY = 8;
+    let completed = 0;
 
-      const words: WordBox[] = [];
-      const lineBuckets: Map<number, { x: number; text: string }[]> = new Map();
+    for (let start = 1; start <= total; start += CONCURRENCY) {
+      const end = Math.min(start + CONCURRENCY - 1, total);
+      const batchNums: number[] = [];
+      for (let p = start; p <= end; p++) batchNums.push(p);
 
-      for (const item of content.items) {
-        if (!('str' in item) || !item.str) continue;
-        const str = item.str;
-        const xStart = Number(item.transform?.[4] ?? 0);
-        const yBottom = Number(item.transform?.[5] ?? 0);
-        const yTop = viewport.height - yBottom;
-        const itemWidth = Math.max(Number(item.width ?? 0), str.length * 4);
+      const batchPages = await Promise.all(
+        batchNums.map(async (pageNum) => {
+          const page = await doc.getPage(pageNum);
+          try {
+            const viewport = page.getViewport({ scale: 1.0 });
+            const content = await page.getTextContent();
 
-        const lineKey = Math.round(yTop / 3) * 3;
-        if (!lineBuckets.has(lineKey)) lineBuckets.set(lineKey, []);
-        if (str.trim()) {
-          lineBuckets.get(lineKey)!.push({ x: xStart, text: str.trim() });
-        }
+            const words: WordBox[] = [];
+            const lineBuckets: Map<number, { x: number; text: string }[]> = new Map();
 
-        const parts = str.split(/(\s+)/);
-        let charOffset = 0;
-        const totalChars = Math.max(str.length, 1);
-        for (const part of parts) {
-          if (part.trim()) {
-            const wx = xStart + (charOffset / totalChars) * itemWidth;
-            words.push({ x: wx, y: yTop, text: part.trim() });
+            for (const item of content.items) {
+              if (!('str' in item) || !item.str) continue;
+              const str = item.str;
+              const xStart = Number(item.transform?.[4] ?? 0);
+              const yBottom = Number(item.transform?.[5] ?? 0);
+              const yTop = viewport.height - yBottom;
+              const itemWidth = Math.max(Number(item.width ?? 0), str.length * 4);
+
+              const lineKey = Math.round(yTop / 3) * 3;
+              let bucket = lineBuckets.get(lineKey);
+              if (!bucket) {
+                bucket = [];
+                lineBuckets.set(lineKey, bucket);
+              }
+              const trimmed = str.trim();
+              if (trimmed) {
+                bucket.push({ x: xStart, text: trimmed });
+              }
+
+              const parts = str.split(/(\s+)/);
+              let charOffset = 0;
+              const totalChars = Math.max(str.length, 1);
+              for (const part of parts) {
+                const pt = part.trim();
+                if (pt) {
+                  const wx = xStart + (charOffset / totalChars) * itemWidth;
+                  words.push({ x: wx, y: yTop, text: pt });
+                }
+                charOffset += part.length;
+              }
+            }
+
+            const sortedY = Array.from(lineBuckets.keys()).sort((a, b) => a - b);
+            const textLines = sortedY.map((yk) => {
+              const items = lineBuckets.get(yk)!;
+              items.sort((a, b) => a.x - b.x);
+              return items.map((it) => it.text).join(' ');
+            });
+
+            return {
+              pageNumber: pageNum,
+              width: viewport.width,
+              height: viewport.height,
+              text: textLines.join('\n'),
+              words,
+            };
+          } finally {
+            page.cleanup();
           }
-          charOffset += part.length;
-        }
-      }
+        })
+      );
 
-      const sortedY = Array.from(lineBuckets.keys()).sort((a, b) => a - b);
-      const textLines = sortedY.map((yk) => {
-        const items = lineBuckets.get(yk)!;
-        items.sort((a, b) => a.x - b.x);
-        return items.map((it) => it.text).join(' ');
-      });
-
-      pages.push({
-        pageNumber: i,
-        width: viewport.width,
-        height: viewport.height,
-        text: textLines.join('\n'),
-        words,
-      });
-
-      if (onProgress && (i % 10 === 0 || i === total)) {
-        onProgress(i, total);
-      }
+      pages.push(...batchPages);
+      completed += batchPages.length;
+      onProgress?.(completed, total);
     }
   } finally {
     await doc.cleanup();

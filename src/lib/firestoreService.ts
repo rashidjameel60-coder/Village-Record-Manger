@@ -779,6 +779,7 @@ export async function importPdfClientSide(params: {
   district: string;
   tehsil: string;
   village: string;
+  preferPdfMetadata?: boolean;
   allowReimport: boolean;
   existingPsids: Set<string>;
   onProgress?: (msg: string) => void;
@@ -791,7 +792,7 @@ export async function importPdfClientSide(params: {
   errors: number;
   failed_pages: FailedPageInfo[];
 }> {
-  const { uid, userName, file, allowReimport, existingPsids, onProgress } = params;
+  const { uid, userName, file, preferPdfMetadata, allowReimport, existingPsids, onProgress } = params;
   const rawBuffer = await file.arrayBuffer();
   const sha = await computeSha256Hex(rawBuffer);
 
@@ -812,19 +813,19 @@ export async function importPdfClientSide(params: {
     );
   }
 
-  // Save raw PDF locally in IndexedDB so "Original PDF" modal works seamlessly
-  await OfflineStore.putPdfBlob(sha, rawBuffer);
+  // Save raw PDF locally in IndexedDB concurrently with PDF text extraction
+  const blobSavePromise = OfflineStore.putPdfBlob(sha, rawBuffer);
 
-  onProgress?.('Extracting PDF pages in browser...');
+  onProgress?.('Extracting PDF pages...');
   const extractedPages = await extractPdfPagesBrowser(rawBuffer, (done, total) => {
-    onProgress?.(`Reading PDF page ${done} / ${total}...`);
+    onProgress?.(`Reading page ${done} / ${total}...`);
   });
 
   let district = clip(params.district, 80);
   let tehsil = clip(params.tehsil, 80);
   let village = clip(params.village, 120);
 
-  if ((!district || !tehsil || !village) && extractedPages.length > 0) {
+  if ((preferPdfMetadata || !district || !tehsil || !village) && extractedPages.length > 0) {
     try {
       const p1 = parseBillPageFromGeometry(
         extractedPages[0].text,
@@ -835,15 +836,24 @@ export async function importPdfClientSide(params: {
         tehsil,
         village
       );
-      district = district || clip(p1.district, 80);
-      tehsil = tehsil || clip(p1.tehsil, 80);
-      village = village || clip(p1.village || file.name.replace(/\.pdf$/i, ''), 120);
+      if (preferPdfMetadata) {
+        district = clip(p1.district, 80) || district;
+        tehsil = clip(p1.tehsil, 80) || tehsil;
+        village = clip(p1.village, 120) || village || clip(file.name.replace(/\.pdf$/i, ''), 120);
+      } else {
+        district = district || clip(p1.district, 80);
+        tehsil = tehsil || clip(p1.tehsil, 80);
+        village = village || clip(p1.village || file.name.replace(/\.pdf$/i, ''), 120);
+      }
     } catch {
-      // handled below
+      if (preferPdfMetadata && !village) {
+        village = clip(file.name.replace(/\.pdf$/i, ''), 120);
+      }
     }
   }
 
   if (!district || !tehsil || !village) {
+    await blobSavePromise;
     throw new Error('District, Tehsil, and Village name are required');
   }
 
@@ -919,54 +929,72 @@ export async function importPdfClientSide(params: {
     }
   }
 
-  for (let i = 0; i < toWrite.length; i += 350) {
-    const chunk = toWrite.slice(i, i + 350);
-    onProgress?.(
-      `Saving records to cloud (${Math.min(i + chunk.length, toWrite.length)} / ${toWrite.length})...`
-    );
-    const batch = writeBatch(db);
-    for (const item of chunk) {
-      batch.set(doc(db, 'bills', item.psid), item.payload);
-    }
+  const BATCH_SIZE = 450;
+  const PARALLEL_BATCHES = 3;
+  const chunks: { psid: string; payload: Record<string, unknown> }[][] = [];
+  for (let i = 0; i < toWrite.length; i += BATCH_SIZE) {
+    chunks.push(toWrite.slice(i, i + BATCH_SIZE));
+  }
+
+  let savedCount = 0;
+  for (let c = 0; c < chunks.length; c += PARALLEL_BATCHES) {
+    const wave = chunks.slice(c, c + PARALLEL_BATCHES);
+    const waveSize = wave.reduce((acc, ch) => acc + ch.length, 0);
+    onProgress?.(`Saving to cloud (${savedCount + waveSize} / ${toWrite.length})...`);
     try {
-      await batch.commit();
+      await Promise.all(
+        wave.map((chunk) => {
+          const batch = writeBatch(db);
+          for (const item of chunk) {
+            batch.set(doc(db, 'bills', item.psid), item.payload);
+          }
+          return batch.commit();
+        })
+      );
+      savedCount += waveSize;
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'bills');
     }
   }
 
-  await addLocationCloud(uid, district, tehsil, village);
-
-  try {
-    if (oldSnap.exists()) {
-      const prevAdded = Number((oldSnap.data() as { added?: number }).added || 0);
-      await updateDoc(importRef, {
-        added: prevAdded + added,
-        duplicates,
-        errors,
-        pages,
-        importedByName: clip(userName, 120),
-        importedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(importRef, {
-        sha256: sha,
-        filename: safeName,
-        district,
-        tehsil,
-        village,
-        importedByUid: uid,
-        importedByName: clip(userName, 120),
-        importedAt: serverTimestamp(),
-        pages,
-        added,
-        duplicates,
-        errors,
-      });
+  const writeLogPromise = (async () => {
+    try {
+      if (oldSnap.exists()) {
+        const prevAdded = Number((oldSnap.data() as { added?: number }).added || 0);
+        await updateDoc(importRef, {
+          added: prevAdded + added,
+          duplicates,
+          errors,
+          pages,
+          importedByName: clip(userName, 120),
+          importedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(importRef, {
+          sha256: sha,
+          filename: safeName,
+          district,
+          tehsil,
+          village,
+          importedByUid: uid,
+          importedByName: clip(userName, 120),
+          importedAt: serverTimestamp(),
+          pages,
+          added,
+          duplicates,
+          errors,
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `imports/${sha}`);
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `imports/${sha}`);
-  }
+  })();
+
+  await Promise.all([
+    addLocationCloud(uid, district, tehsil, village),
+    writeLogPromise,
+    blobSavePromise,
+  ]);
 
   return {
     filename: safeName,
